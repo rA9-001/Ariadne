@@ -3,14 +3,21 @@
 use super::view::View;
 use crate::{
     archive,
+    event::Post,
     folder::Folder,
+    icons::is_picture,
     listing::Listing,
     places::{self, Place},
     query::Query,
     search::Search,
     sort::{self, Column, Sort},
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
 
 /// A folder to come back to.
 pub struct Visit {
@@ -38,10 +45,17 @@ pub struct Tab {
     /// Set while the list shows what a search found, not what is in the folder.
     pub search: Option<Search>,
 
+    /// Finds out how large the folders are, or has done so. Only if somebody wants to know.
+    pub measure: Option<Search>,
+    /// What the folders looked like then.
+    measured: Vec<(OsString, i64)>,
+
     /// Reads the folder and watches it, while the tab is in front.
     pub folder: Option<Folder>,
     /// Marks the answers that are meant for what the tab shows now.
     pub turn: u64,
+    /// It has pictures, and shows them.
+    pub previews: bool,
     /// The folder has not been read yet.
     pub loading: bool,
     /// Why the folder cannot be shown.
@@ -79,7 +93,7 @@ impl Tab {
 
     /// The path, if it is one that people write.
     pub fn address(&self) -> Option<&Path> {
-        matches!(self.place, Place::Folder | Place::Archive).then_some(&self.path)
+        matches!(self.place, Place::Folder | Place::Archive | Place::Server).then_some(&self.path)
     }
 
     /// Whether the list shows files where they really are, and not drives, deleted or packed files.
@@ -87,7 +101,7 @@ impl Tab {
         match self.place {
             Place::Folder => true,
             Place::Computer => self.search.is_some(),
-            Place::RecycleBin | Place::Archive => false,
+            Place::RecycleBin | Place::Archive | Place::Network | Place::Server => false,
         }
     }
 
@@ -102,6 +116,16 @@ impl Tab {
 
     pub fn shows_bin(&self) -> bool {
         self.place == Place::RecycleBin
+    }
+
+    /// Whether it shows computers, or what one of them shares.
+    pub fn shows_network(&self) -> bool {
+        matches!(self.place, Place::Network | Place::Server)
+    }
+
+    /// Whether there is something below what it shows that can be searched.
+    pub fn can_be_searched(&self) -> bool {
+        !self.shows_bin() && !self.shows_network()
     }
 
     pub fn shows_archive(&self) -> bool {
@@ -210,6 +234,8 @@ impl Tab {
         self.query.clear();
         self.search = None;
         self.folder = None;
+        self.measure = None;
+        self.previews = false;
         self.error = None;
         self.wanted_top = None;
         self.view = View::default();
@@ -279,6 +305,8 @@ impl Tab {
     pub fn start_search(&mut self, search: Search) {
         self.search = Some(search);
         self.folder = None;
+        self.measure = None;
+        self.previews = false;
         self.error = None;
         self.view = View::default();
         self.listing = Listing::default();
@@ -294,12 +322,94 @@ impl Tab {
         } else {
             query.filter(listing)
         };
+        if !self.can_be_searched() && !query.contents().is_empty() {
+            // Nobody looks into deleted files.
+            order.clear();
+        }
         // Emptying the recycle bin takes everything with it, so everything is shown.
         if !hidden && self.search.is_none() && !self.shows_bin() {
             order.retain(|&index| !listing.entries[index as usize].is_hidden());
         }
         sort::sort(listing, &mut order, self.sort());
         self.view.show(order, self.listing.entries.len());
+    }
+
+    /// Decides how to show the folder. `wanted` says whether pictures are to be shown at all.
+    pub fn choose_previews(&mut self, wanted: bool) {
+        let listing = &self.listing;
+        let has_pictures = || {
+            let mut entries = listing.entries.iter();
+            entries.any(|entry| is_picture(listing, entry))
+        };
+        let is_folder = self.target().is_some() && self.search.is_none();
+        self.previews = wanted && is_folder && has_pictures();
+    }
+
+    /// Whether the entries are next to each other as well as below each other.
+    pub fn has_tiles(&self) -> bool {
+        self.previews || self.shows_drives()
+    }
+
+    /// Whether it is known how large the folders are, or at least that they are larger than that.
+    pub fn knows_sizes(&self) -> bool {
+        self.measure.is_some() || self.shows_bin()
+    }
+
+    pub fn is_measuring(&self) -> bool {
+        self.measure.as_ref().is_some_and(|measure| measure.running)
+    }
+
+    /// Finds out how large the folders are, if that is not known already.
+    pub fn measure(&mut self, post: &Post) {
+        // Only something new in them can have changed that. It does not matter what else happens
+        // in the folder around them.
+        let folders = self
+            .listing
+            .entries
+            .iter()
+            .filter(|entry| entry.is_folder());
+        let folders = folders.map(|entry| {
+            let name = OsString::from_wide(self.listing.name(entry));
+            (name, entry.modified)
+        });
+        let folders: Vec<_> = folders.collect();
+        if self.is_measuring() || self.measure.is_some() && self.measured == folders {
+            return;
+        }
+        let names: Vec<OsString> = folders.iter().map(|(name, _)| name.clone()).collect();
+        self.measured = folders;
+        self.measure = (!names.is_empty())
+            .then(|| Search::measure(self.path.clone(), names, self.turn, post.clone()));
+    }
+
+    /// Takes over how large they are, in the order of `measured`.
+    pub fn measured(&mut self, sizes: Vec<u64>, done: bool, hidden: bool) {
+        let Some(measure) = &mut self.measure else {
+            return;
+        };
+        measure.running = !done;
+        let names = self
+            .measured
+            .iter()
+            .map(|(name, _)| name.encode_wide().collect());
+        let sizes: HashMap<Vec<u16>, u64> = names.zip(sizes).collect();
+        self.listing
+            .set_sizes(|name, before| match sizes.get(name) {
+                // Until all of it is counted, what was known before is closer to it.
+                Some(&size) if !done => size.max(before),
+                Some(&size) => size,
+                None => before,
+            });
+        if done && self.sort().by == Column::Size {
+            self.arrange(hidden);
+        }
+    }
+
+    /// Only a search looks into the files, and it was not started yet.
+    pub fn waits_for_enter(&self) -> bool {
+        self.search.is_none()
+            && self.can_be_searched()
+            && !Query::new(&self.query).contents().is_empty()
     }
 
     /// The paths of everything that is selected.
@@ -433,7 +543,7 @@ mod tests {
         assert!(tab.shows_drives() && !tab.has_files() && tab.target().is_none());
         tab.fill(places::listing(&drives), false);
         // In the order of their letters, whatever the folders are sorted by.
-        assert_eq!(tab.view.order, [0, 1]);
+        assert_eq!(tab.view.order, [0, 1, 2]);
         assert_eq!(focused(&tab), "Ant (D:)");
         assert_eq!(tab.selection(), [PathBuf::from(r"D:\")]);
         assert_eq!(places::parent(&tab.path), None);

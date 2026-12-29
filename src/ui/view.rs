@@ -160,10 +160,10 @@ impl View {
     }
 
     /// Selects these positions in addition to an earlier selection.
-    pub fn band(&mut self, before: &[bool], from: usize, to: usize) {
+    pub fn band(&mut self, before: &[bool], is_in: impl Fn(usize) -> bool) {
         for position in 0..self.len() {
             let was = before.get(self.entry(position)) == Some(&true);
-            self.mark(position, was || (from..to).contains(&position));
+            self.mark(position, was || is_in(position));
         }
     }
 
@@ -273,9 +273,9 @@ mod tests {
         let mut view = view(6);
         view.select(0, How::Alone);
         let before = view.marks();
-        view.band(&before, 2, 5);
+        view.band(&before, |i| (2..5).contains(&i));
         assert_eq!(selected(&view), [0, 2, 3, 4]);
-        view.band(&before, 2, 3);
+        view.band(&before, |i| (2..3).contains(&i));
         assert_eq!((selected(&view), view.count()), (vec![0, 2], 2));
     }
 

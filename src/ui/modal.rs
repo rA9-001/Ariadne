@@ -28,6 +28,8 @@ pub enum Later {
     /// The menu for a drive, or for a folder that is not in the list.
     PlaceMenu(PathBuf, POINT),
     AppMenu(POINT),
+    /// What else than a name can be looked for.
+    Conditions(POINT),
     /// The menu for the recycle bin as a place.
     BinMenu(POINT),
     /// The menu for what is in it.
@@ -60,6 +62,10 @@ pub fn run(later: Later) {
         Later::PlaceMenu(path, at) => place_menu(window, path, at),
         Later::AppMenu(at) => {
             app_menu(window, at);
+            Ok(())
+        }
+        Later::Conditions(at) => {
+            conditions_menu(window, at);
             Ok(())
         }
         Later::BinMenu(at) => {
@@ -137,6 +143,7 @@ fn file_menu(window: HWND, at: POINT) -> windows::core::Result<()> {
             !tab.listing.entries[i].is_folder() && archive::has_ending(&tab.listing.path(i))
         };
         keys.extend(selected(&is_archive).then_some(Key::Unpack));
+        keys.extend(tab.has_files().then_some(Key::Pack));
         keys.extend(tab.search.is_some().then_some(Key::OpenContaining));
         keys.push(Key::CopyPath);
         (paths, keys)
@@ -156,6 +163,7 @@ fn file_menu(window: HWND, at: POINT) -> windows::core::Result<()> {
                 .into_iter()
                 .map(Job::Unpack)
                 .for_each(|job| app.start(job)),
+            Key::Pack => app.pack(paths),
             key @ (Key::Pin | Key::Unpin) => app.pin(first, key == Key::Pin),
             _ => app.copy_paths(&paths),
         },
@@ -307,13 +315,14 @@ fn place_menu(window: HWND, path: PathBuf, at: POINT) -> windows::core::Result<(
     let mut keys = vec![Key::OpenInNewTab, Key::CopyPath];
     keys.extend(pinning);
     let entries = entries(&keys);
-    let chosen = if Place::of(&path) == Place::Archive {
+    let is_own = |place| matches!(place, Place::Archive | Place::Network | Place::Server);
+    let chosen = if is_own(Place::of(&path)) {
         Err(windows::core::Error::empty())
     } else {
         shell::menu(window, at, Target::Place(path.clone()), &entries)
     };
-    // The shell has no menu for a folder in a ZIP file. A folder that is gone, or on a drive that is not there right now, can still be taken out of
-    // the sidebar.
+    // The shell has no menu for a folder in a ZIP file, and would look for a computer first. A folder that is gone, or on a drive that is
+    // not there right now, can still be taken out of the sidebar.
     let alone = || shell::own_menu(window, at, &entries).map_or(Chosen::Nothing, Chosen::Own);
     let chosen = chosen.unwrap_or_else(|_| alone());
     with(|app| match chosen {
@@ -335,6 +344,23 @@ fn place_menu(window: HWND, path: PathBuf, at: POINT) -> windows::core::Result<(
     Ok(())
 }
 
+/// Each entry shows how to type it.
+fn conditions_menu(window: HWND, at: POINT) {
+    let mut keys = vec![
+        (Key::BySize, Key::InsertSize),
+        (Key::ByDate, Key::InsertDate),
+        (Key::ByContent, Key::InsertContent),
+    ];
+    // Nobody looks into deleted files.
+    if with(|app| !app.tab().can_be_searched()).unwrap_or(false) {
+        keys.pop();
+    }
+    let entries: Vec<Entry> = keys.iter().map(|(key, _)| Entry::new(t(*key))).collect();
+    if let Some(chosen) = shell::own_menu(window, at, &entries) {
+        with(|app| app.add_condition(t(keys[chosen].1)));
+    }
+}
+
 fn app_menu(window: HWND, at: POINT) {
     let Some((settings, order)) = with(|app| (app.settings.clone(), app.tab().order)) else {
         return;
@@ -351,6 +377,8 @@ fn app_menu(window: HWND, at: POINT) {
     let entries = [
         entry(t(Key::ShowHidden), settings.hidden, false),
         entry(t(Key::ShowCreated), settings.created, false),
+        entry(t(Key::ShowSizes), settings.sizes, false),
+        entry(t(Key::ShowPreviews), settings.previews, false),
         entry(t(Key::KeepSort), settings.sort.is_some(), false),
         entry(t(Key::KeepTabs), settings.tabs.is_some(), false),
         entry(t(Key::Default), is_on, true),
@@ -367,16 +395,18 @@ fn app_menu(window: HWND, at: POINT) {
     match shell::own_menu(window, at, &entries) {
         Some(0) => drop(with(|app| app.toggle_hidden())),
         Some(1) => drop(with(|app| app.toggle_created())),
-        Some(2) => {
+        Some(2) => drop(with(|app| app.toggle_sizes())),
+        Some(3) => drop(with(|app| app.toggle_previews())),
+        Some(4) => {
             let sort = settings.sort.is_none().then_some(order);
             change(&|settings| settings.sort = sort);
         }
-        Some(3) => {
+        Some(5) => {
             let on = settings.tabs.is_none();
             change(&|settings| settings.tabs = on.then(Tabs::default));
         }
-        Some(4) if is_on => takeover.turn_off(),
-        Some(4) => {
+        Some(6) if is_on => takeover.turn_off(),
+        Some(6) => {
             let (text, title) = (
                 HSTRING::from(t(Key::TakeOver)),
                 HSTRING::from(t(Key::TakeOverTitle)),
@@ -389,8 +419,8 @@ fn app_menu(window: HWND, at: POINT) {
                 with(|app| app.say(tf(Key::Failed, &[&error.message()])));
             }
         }
-        Some(language @ (5 | 6)) => {
-            let language = if language == 5 {
+        Some(language @ (7 | 8)) => {
+            let language = if language == 7 {
                 Language::English
             } else {
                 Language::German

@@ -31,6 +31,12 @@ pub enum Event {
         /// This is everything, and what is on display was only right some time ago.
         replace: bool,
     },
+    /// How much is in each folder of the one on display, in the order in which they were asked for.
+    Sizes {
+        turn: u64,
+        sizes: Vec<u64>,
+        done: bool,
+    },
     Icon(icons::Loaded),
     Drives(Vec<Drive>),
     /// Copying, moving, deleting or renaming is over.
@@ -39,6 +45,8 @@ pub enum Event {
     Opened(Option<String>),
     /// A link turned out to lead to a folder, or there was a ZIP file in another one.
     Go(PathBuf),
+    /// Another program wants these files in the folder to be selected.
+    Mark(Vec<PathBuf>),
 }
 
 /// The window, once there is one. The first folder is read before that.
@@ -49,10 +57,14 @@ pub fn set_window(window: HWND) {
     wake();
 }
 
-fn wake() {
+pub fn window() -> Option<HWND> {
     let window = WINDOW.load(SeqCst);
-    if window != 0 {
-        let window = Some(HWND(window as _));
+    (window != 0).then_some(HWND(window as _))
+}
+
+fn wake() {
+    let window = window();
+    if window.is_some() {
         let _ = unsafe { PostMessageW(window, WM_EVENT, WPARAM(0), LPARAM(0)) };
     }
 }

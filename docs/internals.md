@@ -72,11 +72,11 @@ already, from pressing `Enter` until all results are on display:
 | | |
 | --- | --- |
 | `dir /s /b` | 13.6 s |
-| Ariadne, for the first time | 0.86 s |
+| Ariadne, for the first time | 1.1 s |
 | Again, 81 results | 0.016 s |
 | Again, 50,000 results | 0.044 s |
 
-The first search is as fast as it gets. Opening sixty thousand folders takes Windows most of a
+The first search is as fast as it gets. Opening sixty thousand folders takes Windows about a
 second, no matter which of its functions is asked, and with how many threads. Ten of them do it on a
 processor with ten cores and twenty threads. Twenty took longer, because opening folders is work
 for the file system, where two threads on a core wait for each other.
@@ -95,6 +95,23 @@ So the way to be faster is not to open them again:
   replaced.
 - **A search that is stopped keeps what it has read**, and the next one goes on from there. When the
   window is closed in the middle of it, nothing is left behind.
+
+**Sizes and dates** are in the file next to the names, so a search for them is not slower. In the
+same `C:\Windows`, `>100mb` takes 0.015 s. The sizes of folders come from there, too: adding up all
+172,000 files below its 86 folders takes 0.006 s, and 1.2 s without the file. `FileSystemObject`, which
+Windows has for scripts, needs 7.1 s, and gives up on `System32` and other folders it may not read
+completely. Ariadne counts what it can read there.
+
+**Contents** are not in the file. Ariadne looks for names, sizes and dates first, and only opens what is
+left. Half of the processor's threads read at the same time, 114 MB of text in 0.03 s, where `findstr`
+needs 0.44 s.
+
+- Text can be UTF-8, UTF-16 or in the old characters of Windows.
+- Word, Excel, PowerPoint, OpenDocument and e-books are ZIP files with text in them, and are unpacked in
+  memory. So are files within a ZIP file that is open in Ariadne.
+- Files that never have text in them, such as pictures and programs, are left out, and so is what is only
+  in the cloud, because reading it would download it.
+- PDF files are left out as well. Windows has nothing that reads them on every PC.
 
 The file is only a cache. Without it, or if it is damaged, the folders are read. For 3.4 million
 names it has 195 MB, and writing it takes up to 70 MB of memory for those seven seconds.
@@ -178,6 +195,33 @@ Explorer uses, asked to unpack the same file:
   from a ZIP file is there as well, and cannot be changed, because the change would be lost. What is
   older than a day is deleted.
 
+**Packing** cuts every file into blocks of 1 MB, which up to sixteen threads pack at the same time and
+which are written one after another. So one large file is as fast as many small ones. The result is as
+large as that of Windows, within one percent:
+
+| | Ariadne | Windows | `tar.exe` |
+| --- | --- | --- | --- |
+| 1,000 small files, 4 MB | 0.03 s | 7.0 s | 0.28 s |
+| 6 large files, 150 MB | 0.32 s | 3.6 s | 2.9 s |
+
+If a file cannot be read, or the work is stopped, no ZIP file is left behind.
+
+## Thumbnails
+
+Off until they are turned on, and then only for folders with a picture or a video in them. Windows makes
+them and keeps them on the disk, the same ones the Windows Explorer shows. Ariadne asks for what is on
+display and nothing else, the last one first, so that fast scrolling does not have to wait for what is
+gone again. Up to eight threads do that, and most of them end when there is nothing left to do.
+
+When all of them take more than 32 MB, those that were not on display lately are forgotten. Leaving the
+folder forgets all of them. A file that is only in the cloud is not downloaded for its thumbnail.
+
+## Network
+
+"Network" lists the computers that Windows finds, and those with a network drive. Which folders are
+shared, Ariadne asks the computer itself. If it wants a password, Windows
+asks for it, and Ariadne never sees it. Names that end with `$` are hidden, as Windows intends.
+
 ## Drives
 
 The start view asks every drive on a thread of its own. One that sleeps, or a network drive that is
@@ -232,6 +276,13 @@ All of this is under `HKEY_CURRENT_USER\Software\Classes`:
 
 A default verb that was there before is written down and comes back when Ariadne is turned off. If
 the executable was moved, start it once from its new place, and it corrects the keys.
+
+**"Show in folder" in other programs** is a function of Windows. It opens the folder, which starts
+Ariadne if it is the default. Then it waits for a window with that folder on a list that the shell
+keeps, to have the file selected there. Without an entry on that list, the other program would wait for
+twenty seconds. So a new window goes on it for up to ten seconds, answers that one question, and leaves.
+From the call to the selected file, this takes 0.2 to 0.4 s. It only happens while Ariadne is the
+default.
 
 For setting up a PC with a script, `ariadne.exe --set-default` and `ariadne.exe --remove` do the
 same as the menu. `ariadne.exe <folder>` opens a folder or a ZIP file, `ariadne.exe shell:RecycleBinFolder` the

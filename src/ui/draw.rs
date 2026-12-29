@@ -10,12 +10,13 @@ use super::{
 };
 use crate::{
     format,
-    gfx::{Align, Canvas, Color, Font, Rect},
+    gfx::{Align, Canvas, Color, Font, Image, Rect},
     icons::{self, Icons},
     loc::{Key, t, tf},
-    places::{COMPUTER, Drive, RECYCLE_BIN, parent, title},
+    places::{COMPUTER, Drive, NETWORK, Place, RECYCLE_BIN, parent, title},
     sort::Column,
 };
+use std::path::Path;
 use windows::Win32::{Graphics::Gdi::HDC, UI::WindowsAndMessaging::IsZoomed};
 
 /// Numbers of the signs in the icon font.
@@ -30,6 +31,7 @@ mod sign {
     pub const UP: u16 = 0xE74A;
     pub const CHEVRON: u16 = 0xE76C;
     pub const SEARCH: u16 = 0xE721;
+    pub const FILTER: u16 = 0xE71C;
     pub const MORE: u16 = 0xE712;
     pub const COMPUTER: u16 = 0xE977;
     pub const BIN: u16 = 0xE74D;
@@ -269,24 +271,23 @@ impl App {
         }
         let glyph = field.cut_left(self.px(30));
         c.glyph(Font::Icon, sign::SEARCH, glyph, theme.dim);
-        if !self.tab().query.is_empty() {
-            let cross = self.area(Hit::ClearSearch);
-            c.round(
-                cross,
-                self.px(4),
-                if self.is_hot(Hit::ClearSearch) {
-                    theme.line
-                } else {
-                    0
-                },
-            );
-            c.glyph(Font::SmallIcon, sign::CLOSE, cross, theme.dim);
-            field.r = cross.l;
+        for (hit, sign) in [
+            (Hit::Conditions, sign::FILTER),
+            (Hit::ClearSearch, sign::CLOSE),
+        ] {
+            let button = self.area(hit);
+            if button.is_empty() {
+                continue;
+            }
+            let back = if self.is_hot(hit) { theme.line } else { 0 };
+            c.round(button, self.px(4), back);
+            c.glyph(Font::SmallIcon, sign, button, theme.dim);
+            field.r = button.l;
         }
         if !editing {
             let query = &self.tab().query;
             let (text, color) = match query.as_str() {
-                "" if self.tab().shows_bin() => (t(Key::FilterHint), theme.faint),
+                "" if !self.tab().can_be_searched() => (t(Key::FilterHint), theme.faint),
                 "" => (t(Key::SearchHint), theme.faint),
                 query => (query, theme.text),
             };
@@ -389,9 +390,10 @@ impl App {
         let (hot, dropping) = (self.is_hot(hit), self.drop == Some(hit));
         let tab = &self.tabs[self.active];
         let root = tab.listing.path(tab.view.entry(position));
-        let Some(drive) = self.drives.iter().find(|drive| drive.root == root) else {
+        let drive = self.drives.iter().find(|drive| drive.root == root);
+        if drive.is_none() && root != Path::new(NETWORK) {
             return;
-        };
+        }
         let (back, corner) = (tile.inset(self.px(5), self.px(3)), self.px(6));
         let selected = tab.view.is_selected(position);
         self.draw_mark(c, back, corner, selected, hot, dropping);
@@ -403,21 +405,26 @@ impl App {
         let size = self.px(16) * 2;
         let picture = area.cut_left(size).middle(size, size);
         area.cut_left(self.px(12));
-        let key = icons::Key::Drive(root);
+        let key = match drive {
+            Some(_) => icons::Key::Drive(root),
+            None => icons::Key::Network,
+        };
         if let Some(image) = self.icons.image(&key) {
             c.image(image, picture.l, picture.t, 255);
         } else if self.icons.kind(&key).is_some() {
             // Windows was asked, and has none.
-            c.glyph(Font::Icon, sign_of(drive), picture, theme.dim);
+            let sign = drive.map_or(sign::NETWORK, sign_of);
+            c.glyph(Font::Icon, sign, picture, theme.dim);
         }
         let name = area.cut_top(self.px(22));
-        c.text(
-            Font::Body,
-            &wide(&drive.title()),
-            name,
-            theme.text,
-            Align::Left,
-        );
+        let title = drive.map_or_else(|| t(Key::Network).into(), Drive::title);
+        c.text(Font::Body, &wide(&title), name, theme.text, Align::Left);
+        let Some(drive) = drive else {
+            let hint = wide(t(Key::NetworkHint));
+            let area = area.cut_top(self.px(22));
+            c.text(Font::Small, &hint, area, theme.dim, Align::Left);
+            return;
+        };
         if drive.total == 0 {
             return;
         }
@@ -537,11 +544,13 @@ impl App {
             }
             if drives {
                 self.draw_drive(c, position);
+            } else if self.tab().previews {
+                self.draw_picture(c, position);
             } else {
                 self.draw_line(c, position, &mut date);
             }
         }
-        if count == 0 && !self.tab().loading {
+        if count == 0 && (!self.tab().loading || self.tab().shows_network()) {
             self.draw_nothing(c);
         }
         if let Some(band) = self.band() {
@@ -553,6 +562,51 @@ impl App {
             let side = self.px(if wide { 2 } else { 4 });
             let color = if wide { theme.dim } else { theme.faint };
             c.round(handle.inset(side, self.px(2)), self.px(SCROLL), color);
+        }
+    }
+
+    /// A file as a tile, with what it looks like if that is known.
+    fn draw_picture(&mut self, c: &mut Canvas, position: usize) {
+        let theme = self.theme;
+        let hit = Hit::Item(position);
+        let (hot, dropping) = (self.is_hot(hit), self.drop == Some(hit));
+        let (back, corner) = (
+            self.line(position).inset(self.px(5), self.px(5)),
+            self.px(6),
+        );
+        let (area, name) = self.picture(position);
+        let renaming = self.renaming() == Some(position);
+        let cut = self.is_cut(position);
+        let selected = self.tab().view.is_selected(position);
+        self.draw_mark(c, back, corner, selected, hot, dropping);
+
+        let (icons, tab) = (&mut self.icons, &self.tabs[self.active]);
+        let index = tab.view.entry(position);
+        let entry = &tab.listing.entries[index];
+        if tab.view.focus == Some(position) && self.focused {
+            c.outline(back, corner, 1, theme.faint);
+        }
+        let pale = cut || entry.is_hidden();
+        let mut show = |image: &Image| {
+            let place = area.middle(image.width, image.height);
+            c.image(image, place.l, place.t, if pale { 110 } else { 255 });
+        };
+        let key = icons::is_picture(&tab.listing, entry).then(|| icons::Key::Preview {
+            path: tab.listing.path(index),
+            modified: entry.modified,
+            away: entry.is_away(),
+        });
+        if let Some(image) = key.as_ref().and_then(|key| icons.image(key)) {
+            show(image);
+        } else if key.is_none_or(|key| icons.kind(&key).is_some()) {
+            // There is nothing to see in it, or Windows does not know how.
+            let key = icons::Key::Large(Icons::key(&tab.listing, index, false).into());
+            icons.image(&key).map(show);
+        }
+        if !renaming {
+            let color = if pale { theme.dim } else { theme.text };
+            let text = tab.listing.name(entry);
+            c.text(Font::Body, text, name, color, Align::Centre);
         }
     }
 
@@ -593,7 +647,11 @@ impl App {
         let pale = cut || entry.is_hidden();
         let mut name = cell(0);
         let picture = name.cut_left(small).middle(small, small);
-        let key = Icons::key(&tab.listing, index, tab.shows_archive());
+        let key = match tab.place() {
+            Place::Network => icons::Key::Server,
+            Place::Server => icons::Key::Share,
+            _ => Icons::key(&tab.listing, index, tab.shows_archive()),
+        };
         if let Some(image) = icons.image(&key) {
             c.image(image, picture.l, picture.t, if pale { 110 } else { 255 });
         }
@@ -629,9 +687,14 @@ impl App {
         } else if let Some(kind) = icons.kind(&key) {
             small(c, kind, cell(3), Align::Left);
         }
-        // Of a deleted folder, it is known how much is in it.
-        if !entry.is_folder() || tab.shows_bin() {
-            small(c, &wide(&format::size(entry.size)), cell(4), Align::Right);
+        // Of a deleted folder, it is known how much is in it. A size that still grows is pale.
+        let grows = entry.is_folder() && tab.is_measuring();
+        if !entry.is_folder() || tab.knows_sizes() && (entry.size > 0 || !grows) {
+            let color = if grows { theme.faint } else { theme.dim };
+            let size = wide(&format::size(entry.size));
+            if !cell(4).is_empty() {
+                c.text(Font::Small, &size, cell(4), color, Align::Right);
+            }
         }
     }
 
@@ -640,13 +703,25 @@ impl App {
         let text = match &tab.error {
             Some(error) => error.as_str(),
             None if tab.is_searching() => return,
+            None if tab.loading => t(Key::LookingAround),
             None if tab.search.is_some() || !tab.query.is_empty() => t(Key::NoMatches),
             None if tab.shows_bin() => t(Key::BinIsEmpty),
+            None if tab.place() == Place::Network => t(Key::NoComputers),
+            None if tab.place() == Place::Server => t(Key::NothingShared),
             None => t(Key::Empty),
         };
         let mut area = self.layout.list.inset(self.px(20), 0);
-        let area = area.cut_top(self.px(120));
-        c.text(Font::Body, &wide(text), area, self.theme.dim, Align::Centre);
+        area.cut_top(self.px(48));
+        for line in text.lines() {
+            let line_area = area.cut_top(self.px(24));
+            c.text(
+                Font::Body,
+                &wide(line),
+                line_area,
+                self.theme.dim,
+                Align::Centre,
+            );
+        }
     }
 
     fn draw_status(&self, c: &mut Canvas) {
@@ -698,16 +773,27 @@ impl App {
         }
         match &tab.search {
             Some(search) if search.running => {
-                let folders = search.folders.load(std::sync::atomic::Ordering::Relaxed);
-                tf(Key::Searching, &[&format::count(folders as usize), &all])
+                let count = |number: &std::sync::atomic::AtomicU64| {
+                    let number = number.load(std::sync::atomic::Ordering::Relaxed);
+                    (number, format::count(number as usize))
+                };
+                let [(_, done), (files, of)] = [&search.files[0], &search.files[1]].map(count);
+                if files > 0 {
+                    return tf(Key::LookingInside, &[&done, &of, &all]);
+                }
+                let (_, folders) = count(&search.folders);
+                tf(Key::Searching, &[&folders, &all])
             }
             Some(_) => tf(Key::Found, &[&all]),
+            None if tab.waits_for_enter() => t(Key::EnterToLook).into(),
             None => {
                 let mut text = match tab.view.len() {
                     1 => t(Key::OneItem).into(),
                     _ => tf(Key::Items, &[&all]),
                 };
-                if tab.shows_bin() && tab.view.len() > 0 {
+                if tab.is_measuring() {
+                    text += &format!("  ·  {}", t(Key::Measuring));
+                } else if tab.knows_sizes() && tab.view.len() > 0 {
                     let bytes = tab.listing.entries.iter().map(|entry| entry.size).sum();
                     text += &format!("  ·  {}", format::size(bytes));
                 }

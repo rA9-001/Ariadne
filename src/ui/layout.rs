@@ -3,6 +3,7 @@
 use super::App;
 use crate::{
     gfx::{Font, Rect},
+    icons::PREVIEW,
     loc::{Key, t},
     places::{self, Place},
     sort::Column,
@@ -28,6 +29,8 @@ pub enum Hit {
     Path,
     Search,
     ClearSearch,
+    /// What else than a name can be looked for.
+    Conditions,
     Menu,
     Computer,
     Known(usize),
@@ -90,6 +93,8 @@ const STATUS: i32 = 28;
 const BUTTON: i32 = 32;
 /// Least width and height of a drive, with the space around it.
 const TILE: (i32, i32) = (280, 84);
+/// The same for a picture with its name.
+const PICTURE: (i32, i32) = (PREVIEW.0 + 24, PREVIEW.1 + 48);
 /// Width of the scroll bar and the least height of its handle.
 pub const SCROLL: i32 = 12;
 pub const HANDLE: i32 = 32;
@@ -102,10 +107,10 @@ impl App {
 
     /// The height of a line, which consists of one file or of several drives.
     pub fn row(&self) -> i32 {
-        self.px(if self.tab().shows_drives() {
-            TILE.1
-        } else {
-            ROW
+        self.px(match self.tab() {
+            tab if tab.shows_drives() => TILE.1,
+            tab if tab.previews => PICTURE.1,
+            _ => ROW,
         })
     }
 
@@ -130,10 +135,13 @@ impl App {
             l.tools = all.cut_top(self.px(TOOLS));
             self.arrange_tools(&mut l);
         }
-        let mut across = 1;
-        if self.tab().shows_drives() {
-            across = ((all.w() - self.px(SCROLL)) / self.px(TILE.0)).max(1) as usize;
-        } else {
+        let fit = |width| ((all.w() - self.px(SCROLL)) / self.px(width)).max(1) as usize;
+        let across = match self.tab() {
+            tab if tab.shows_drives() => fit(TILE.0),
+            tab if tab.previews => fit(PICTURE.0),
+            _ => 1,
+        };
+        if !self.tab().shows_drives() {
             l.header = all.cut_top(self.px(HEADER));
             self.arrange_columns(&mut l);
         }
@@ -206,13 +214,16 @@ impl App {
         row.cut_right(self.px(6));
         let search = self.px(230).min(row.w() * 2 / 5);
         l.search = row.cut_right(search);
+        let mut field = l.search;
+        field.cut_right(self.px(4));
+        let mut button = || {
+            field
+                .cut_right(self.px(24))
+                .middle(self.px(20), self.px(20))
+        };
+        l.spots.push((Hit::Conditions, button()));
         if !self.tab().query.is_empty() {
-            let cross = Rect {
-                l: l.search.r - self.px(28),
-                ..l.search
-            };
-            l.spots
-                .push((Hit::ClearSearch, cross.middle(self.px(20), self.px(20))));
+            l.spots.push((Hit::ClearSearch, button()));
         }
         l.spots.push((Hit::Search, l.search));
         row.cut_right(self.px(8));
@@ -225,7 +236,7 @@ impl App {
     fn arrange_crumbs(&mut self, l: &mut Layout) {
         let path = &self.tab().path;
         let mut parts = vec![path.clone()];
-        if matches!(self.tab().place(), Place::Folder | Place::Archive) {
+        if !matches!(self.tab().place(), Place::Computer | Place::RecycleBin) {
             while let Some(parent) = places::parent(&parts[parts.len() - 1]) {
                 parts.push(parent);
             }
@@ -322,7 +333,9 @@ impl App {
                 Rect::default()
             }
         };
-        let size = column(92, 160);
+        // Nothing is known about computers but their names.
+        let is_network = self.tab().shows_network();
+        let mut size = column(92, 160);
         // In search results, this column says where a file is, and in the recycle bin where it was.
         let tab = self.tab();
         let folder = tab.search.is_some() || tab.shows_bin();
@@ -333,7 +346,10 @@ impl App {
         } else {
             Rect::default()
         };
-        let modified = column(140, 200);
+        let mut modified = column(140, 200);
+        if is_network {
+            (size, modified) = Default::default();
+        }
         l.columns = [
             (Column::Name, row),
             (Column::Modified, modified),
@@ -366,13 +382,24 @@ impl App {
         )
     }
 
+    /// Where a tile has its picture, and the name below.
+    pub fn picture(&self, position: usize) -> (Rect, Rect) {
+        let mut area = self.line(position).inset(self.px(12), self.px(12));
+        let name = area.cut_bottom(self.px(22));
+        area.cut_bottom(self.px(2));
+        (area, name)
+    }
+
     /// The entry a point is on.
     fn position(&self, x: i32, y: i32) -> Option<usize> {
         let view = &self.tab().view;
         let across = view.across.max(1);
         let line = (y - self.layout.list.t + view.top).max(0) / self.row();
         let first = line as usize * across;
-        (first..view.len().min(first + across)).find(|&position| self.line(position).contains(x, y))
+        // Between two pictures there is room for beginning to draw a box.
+        let gap = if self.tab().previews { self.px(5) } else { 0 };
+        let mut line = first..view.len().min(first + across);
+        line.find(|&position| self.line(position).inset(gap, gap).contains(x, y))
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {

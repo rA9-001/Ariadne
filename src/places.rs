@@ -5,6 +5,7 @@ use crate::{
     event::{Event, Post},
     listing::{Listing, Raw},
     loc::{Key, t},
+    network,
 };
 use std::{
     os::windows::ffi::OsStringExt,
@@ -27,6 +28,9 @@ pub const COMPUTER: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 /// The same for the recycle bin.
 pub const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
+/// The computers in the network.
+pub const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+
 /// What a path leads to.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum Place {
@@ -35,6 +39,9 @@ pub enum Place {
     Folder,
     Computer,
     RecycleBin,
+    Network,
+    /// A computer with folders that it shares.
+    Server,
     /// A ZIP file, or a folder in one.
     Archive,
 }
@@ -53,6 +60,8 @@ impl Place {
         match path.as_os_str() {
             path if path == COMPUTER => Self::Computer,
             path if path == RECYCLE_BIN => Self::RecycleBin,
+            path if path == NETWORK => Self::Network,
+            _ if network::server(path).is_some() => Self::Server,
             _ => Self::Folder,
         }
     }
@@ -63,6 +72,7 @@ pub fn special(text: &str) -> Option<PathBuf> {
     let names = [
         (COMPUTER, [COMPUTER, "shell:MyComputerFolder"]),
         (RECYCLE_BIN, [RECYCLE_BIN, "shell:RecycleBinFolder"]),
+        (NETWORK, [NETWORK, "shell:NetworkPlacesFolder"]),
     ];
     let is = |name: &str| name.eq_ignore_ascii_case(text);
     let mut all = names.iter();
@@ -70,11 +80,13 @@ pub fn special(text: &str) -> Option<PathBuf> {
         .map(|(path, _)| path.into())
 }
 
-/// The way up. Above the drives is the place that shows all of them.
+/// The way up. Above the drives and the network is the place that shows them all.
 pub fn parent(path: &Path) -> Option<PathBuf> {
     match (Place::by_name(path), path.parent()) {
         (Place::Computer, _) => None,
         (Place::Folder, Some(parent)) => Some(parent.into()),
+        (Place::Folder, None) => Some(network::above(path).unwrap_or(COMPUTER.into())),
+        (Place::Server, _) => Some(NETWORK.into()),
         _ => Some(COMPUTER.into()),
     }
 }
@@ -84,9 +96,15 @@ pub fn title(path: &Path) -> String {
     match Place::by_name(path) {
         Place::Computer => t(Key::Computer).into(),
         Place::RecycleBin => t(Key::RecycleBin).into(),
+        Place::Network => t(Key::Network).into(),
         _ => {
             let name = path.file_name().unwrap_or(path.as_os_str());
-            name.to_string_lossy().trim_end_matches('\\').to_owned()
+            let name = name.to_string_lossy();
+            let name = name.trim_end_matches('\\');
+            // A computer, or a folder it shares.
+            let start = name.strip_prefix(r"\\").and_then(|name| name.rfind('\\'));
+            let start = start.map_or(0, |at| at + 3);
+            name[start..].trim_start_matches('\\').to_owned()
         }
     }
 }
@@ -136,7 +154,7 @@ pub fn is_removable(path: &Path) -> bool {
         .is_some_and(|root| matches!(kind(root), DRIVE_REMOVABLE | DRIVE_CDROM))
 }
 
-/// The drives as entries of a listing.
+/// The drives as entries of a listing, and behind them the way into the network.
 pub fn listing(drives: &[Drive]) -> Listing {
     let mut listing = Listing::default();
     for drive in drives {
@@ -144,6 +162,9 @@ pub fn listing(drives: &[Drive]) -> Listing {
         let raw = Raw::new(&title, FILE_ATTRIBUTE_DIRECTORY.0, 0, 0);
         listing.push_placed(&drive.root, Path::new(""), &raw);
     }
+    let title: Vec<u16> = t(Key::Network).encode_utf16().collect();
+    let raw = Raw::new(&title, FILE_ATTRIBUTE_DIRECTORY.0, 0, 0);
+    listing.push_placed(Path::new(NETWORK), Path::new(""), &raw);
     listing
 }
 

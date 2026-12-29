@@ -102,12 +102,34 @@ texts! {
     NoMatches: "Nothing here matches", "Hier passt nichts";
 
     // ---------- Bars ----------
-    SearchHint: "Filter — Enter searches below", "Filtern — Enter sucht tiefer";
+    SearchHint: "Filter — Enter goes deeper", "Filtern — Enter sucht tiefer";
     FilterHint: "Filter", "Filtern";
     Items: "{0} items", "{0} Elemente";
     OneItem: "1 item", "1 Element";
     Selected: "{0} of {1} selected", "{0} von {1} ausgewählt";
     Searching: "Searching … {0} folders, {1} found", "Suche … {0} Ordner, {1} gefunden";
+    LookingInside: "Searching … {0} of {1} files, {2} found", "Suche … {0} von {1} Dateien, {2} gefunden";
+    Measuring: "measuring folders …", "Ordnergrößen werden berechnet …";
+    Network: "Network", "Netzwerk";
+    NetworkHint: "Computers and shared folders", "Computer und freigegebene Ordner";
+    LookingAround: "Looking around in the network …", "Suche im Netzwerk …";
+    NoComputers:
+        "No computers found\n\
+         Windows only shows them if this network is set to private.\n\
+         A computer you know opens if you type \\\\name at the top.",
+        "Keine Computer gefunden\n\
+         Windows zeigt sie nur, wenn dieses Netzwerk als privat eingestellt ist.\n\
+         Einen Computer, den du kennst, öffnest du oben mit \\\\name.";
+    NothingShared: "This computer shares no folders", "Dieser Computer gibt keine Ordner frei";
+    KindServer: "Computer", "Computer";
+    KindShare: "Shared folder", "Freigegebener Ordner";
+    EnterToLook: "Press Enter to look into the files", "Enter drücken, um in den Dateien zu suchen";
+    BySize: "By size, like >10mb", "Nach Größe, wie >10mb";
+    ByDate: "By date, like date:week", "Nach Datum, wie datum:woche";
+    ByContent: "By content, like content:\"invoice\"", "Nach Inhalt, wie inhalt:\"rechnung\"";
+    InsertSize: ">10mb", ">10mb";
+    InsertDate: "date:week", "datum:woche";
+    InsertContent: "content:\"\"", "inhalt:\"\"";
     Found: "{0} found", "{0} gefunden";
 
     // ---------- Menus ----------
@@ -116,6 +138,7 @@ texts! {
     Copy: "Copy", "Kopieren";
     CopyPath: "Copy path", "Pfad kopieren";
     Unpack: "Unpack", "Entpacken";
+    Pack: "Pack into a ZIP file", "In eine ZIP-Datei packen";
     UnpackAll: "Unpack everything", "Alles entpacken";
     Pin: "Pin to the sidebar", "An die Seitenleiste anheften";
     Unpin: "Unpin from the sidebar", "Von der Seitenleiste lösen";
@@ -124,25 +147,30 @@ texts! {
     Redo: "Redo", "Wiederholen";
     ShowHidden: "Hidden files", "Versteckte Dateien";
     ShowCreated: "Date created", "Erstelldatum";
+    ShowSizes: "Folder sizes", "Ordnergrößen";
+    ShowPreviews: "Thumbnails", "Vorschaubilder";
     KeepSort: "Remember the sorting", "Sortierung merken";
     KeepTabs: "Remember the tabs", "Tabs merken";
     EmptyBin: "Empty the recycle bin", "Papierkorb leeren";
     Restore: "Restore", "Wiederherstellen";
     DeleteForever: "Delete permanently", "Endgültig löschen";
     Open: "Open", "Öffnen";
-    Default: "Open all folders in Ariadne", "Alle Ordner in Ariadne öffnen";
+    Default: "Set as default", "Als Standard festlegen";
     OpenInAriadne: "Open in Ariadne", "In Ariadne öffnen";
     About: "Ariadne {0} on GitHub", "Ariadne {0} auf GitHub";
 
     // ---------- Messages ----------
-    TakeOverTitle: "Open all folders in Ariadne?", "Alle Ordner in Ariadne öffnen?";
+    TakeOverTitle: "Set Ariadne as default?", "Ariadne als Standard festlegen?";
     TakeOver:
-        "Folders, drives and Win+E will open in Ariadne instead of the Windows Explorer. \
-         The desktop and the taskbar stay as they are.\n\n\
+        "Folders, drives and Win+E will open in Ariadne instead of the Windows Explorer, and so \
+         will “Show in folder” in most other programs. The desktop and the taskbar stay as they \
+         are.\n\n\
          The same menu entry turns it off again. Do that before you delete Ariadne.",
-        "Ordner, Laufwerke und Win+E öffnen sich dann in Ariadne statt im Windows Explorer. \
-         Desktop und Taskleiste bleiben, wie sie sind.\n\n\
+        "Ordner, Laufwerke und Win+E öffnen sich dann in Ariadne statt im Windows Explorer, \
+         ebenso „Im Ordner anzeigen“ in den meisten anderen Programmen. Desktop und Taskleiste \
+         bleiben, wie sie sind.\n\n\
          Derselbe Menüpunkt schaltet das wieder aus. Mach das, bevor du Ariadne löschst.";
+    Packing: "Packing", "Packen";
     Unpacking: "Unpacking", "Entpacken";
     OnlyToRead:
         "Nothing can be changed inside a ZIP file. Unpack it first.",

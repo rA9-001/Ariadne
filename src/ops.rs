@@ -9,6 +9,7 @@ use crate::{
     archive,
     event::{Event, Post},
     listing::{long, verbatim},
+    pack,
     query::lower,
     recycle, unpack,
     wipe::wipe,
@@ -73,6 +74,11 @@ pub enum Job {
     },
     /// Everything in a ZIP file, into a new folder next to it.
     Unpack(PathBuf),
+    /// All of these into a new ZIP file in a folder.
+    Pack {
+        from: Vec<PathBuf>,
+        to: PathBuf,
+    },
     /// Each of these to a new path. Nobody else has seen those yet.
     CopyAs(Vec<(PathBuf, PathBuf)>),
     Undo(Vec<Step>),
@@ -141,6 +147,17 @@ pub struct Outcome {
     pub archive: Option<PathBuf>,
 }
 
+impl Outcome {
+    /// These are there now, and were not before.
+    pub fn created(new: Vec<PathBuf>) -> Self {
+        Self {
+            steps: new.iter().cloned().map(Step::Created).collect(),
+            new,
+            ..Default::default()
+        }
+    }
+}
+
 pub fn start(job: Job, post: Post) {
     thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
@@ -179,6 +196,7 @@ fn work(job: Job) -> Outcome {
         Job::Empty => return purge(recycle::Bin::new().places()),
         Job::Number(files, name) => return give_names(numbered(&files, &name)),
         Job::Unpack(file) => return unpack::all(&file),
+        Job::Pack { from, to } => return pack::pack(from, &to),
         Job::Copy { from, to } => match archive::packed(&from) {
             Some(Ok((archive, numbers))) => return unpack::some(&archive, &numbers, &to),
             Some(Err(error)) => {
@@ -409,7 +427,7 @@ unsafe fn perform(job: Job, done: Rc<RefCell<Done>>) -> Result<()> {
                 }
             }
             // These find out first what there is.
-            Job::Empty | Job::Number(..) | Job::Unpack(_) => return Ok(()),
+            Job::Empty | Job::Number(..) | Job::Unpack(_) | Job::Pack { .. } => return Ok(()),
             Job::Undo(steps) | Job::Redo(steps) => {
                 for step in steps.iter().rev() {
                     match step {

@@ -11,7 +11,7 @@ use crate::{
 };
 use std::{
     collections::HashSet,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -25,7 +25,8 @@ use windows::{
 };
 
 /// Shows how far it is, once it takes long enough that somebody wonders.
-struct Progress {
+pub struct Progress {
+    title: Key,
     name: String,
     started: Instant,
     dialog: Option<IProgressDialog>,
@@ -35,8 +36,9 @@ struct Progress {
 const PATIENCE: Duration = Duration::from_millis(700);
 
 impl Progress {
-    fn new(name: String) -> Self {
+    pub fn new(title: Key, name: String) -> Self {
         Self {
+            title,
             name,
             started: Instant::now(),
             dialog: None,
@@ -44,7 +46,7 @@ impl Progress {
     }
 
     /// Returns whether to go on.
-    fn report(&mut self, done: u64, all: u64) -> bool {
+    pub fn report(&mut self, done: u64, all: u64) -> bool {
         let so_far = self.started.elapsed();
         let part = done as f64 / all.max(1) as f64;
         let left = so_far.as_secs_f64() * (1.0 - part) / part.max(0.001);
@@ -64,7 +66,7 @@ impl Progress {
         unsafe {
             let dialog: IProgressDialog =
                 CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_ALL)?;
-            dialog.SetTitle(&HSTRING::from(t(Key::Unpacking)))?;
+            dialog.SetTitle(&HSTRING::from(t(self.title)))?;
             dialog.SetLine(1, &HSTRING::from(self.name.as_str()), true, None)?;
             dialog.StartProgressDialog(None, None::<&IUnknown>, PROGDLG_AUTOTIME, None)?;
             Ok(dialog)
@@ -80,7 +82,7 @@ impl Drop for Progress {
     }
 }
 
-fn failed(error: io::Error) -> Outcome {
+pub fn failed(error: io::Error) -> Outcome {
     Outcome {
         error: Some(crate::explain(&error)),
         ..Default::default()
@@ -123,21 +125,26 @@ fn names(archive: &Archive, numbers: &[u32]) -> Vec<(u32, OsString)> {
     alone
         .map(|&number| {
             let name = archive.file_name(number);
-            let path = Path::new(&name);
-            let numbered = (2..).map(|i| {
-                let mut new = path.file_stem().unwrap_or_default().to_owned();
-                new.push(format!(" ({i})"));
-                if let Some(extension) = path.extension() {
-                    new.push(".");
-                    new.push(extension);
-                }
-                new
-            });
-            let mut names = std::iter::once(name.clone()).chain(numbered);
-            let free = names.find(|name| taken.insert(name.to_ascii_lowercase()));
-            (number, free.unwrap_or(name))
+            (number, free(&name, &mut taken))
         })
         .collect()
+}
+
+/// The first of "name.txt", "name (2).txt", "name (3).txt" that is not `taken`, and now is.
+pub fn free(name: &OsStr, taken: &mut HashSet<OsString>) -> OsString {
+    let path = Path::new(name);
+    let numbered = (2..).map(|i| {
+        let mut new = path.file_stem().unwrap_or_default().to_owned();
+        new.push(format!(" ({i})"));
+        if let Some(extension) = path.extension() {
+            new.push(".");
+            new.push(extension);
+        }
+        new
+    });
+    let mut names = std::iter::once(name.to_owned()).chain(numbered);
+    let free = names.find(|name| taken.insert(name.to_ascii_lowercase()));
+    free.unwrap_or_default()
 }
 
 fn is_there(path: &Path) -> bool {
@@ -145,7 +152,7 @@ fn is_there(path: &Path) -> bool {
 }
 
 /// Whether files can be made in a folder without asking for more rights.
-fn can_write(folder: &Path) -> bool {
+pub fn can_write(folder: &Path) -> bool {
     let path = folder.join(format!("~ariadne {}", process::id()));
     let mut options = fs::File::options();
     options.write(true).create_new(true);
@@ -159,10 +166,8 @@ fn into(archive: &Archive, wanted: Vec<(u32, OsString)>, to: &Path) -> Outcome {
     if is_free && can_write(to) {
         let (new, error, _) = write(archive, wanted, to);
         return Outcome {
-            steps: new.iter().cloned().map(Step::Created).collect(),
-            new,
             error,
-            ..Default::default()
+            ..Outcome::created(new)
         };
     }
     let folder = match archive::temporary() {
@@ -171,20 +176,29 @@ fn into(archive: &Archive, wanted: Vec<(u32, OsString)>, to: &Path) -> Outcome {
     };
     let (new, error, stopped) = write(archive, wanted, &folder);
     let mut outcome = Outcome::default();
-    if !stopped && !new.is_empty() {
-        outcome = ops::perform_all(Job::Move {
-            from: new,
-            to: to.into(),
-        });
-        for step in &mut outcome.steps {
-            // Undoing that means to delete it, and not to put it where nobody ever saw it.
-            if let Step::Moved { to, .. } = step {
-                *step = Step::Created(std::mem::take(to));
-            }
-        }
+    if !stopped {
+        outcome = hand_over(new, to);
     }
     outcome.error = error.or(outcome.error);
     let _ = fs::remove_dir_all(folder);
+    outcome
+}
+
+/// Lets Windows put new files where they belong, which can ask for whatever that needs.
+pub fn hand_over(new: Vec<PathBuf>, to: &Path) -> Outcome {
+    if new.is_empty() {
+        return Outcome::default();
+    }
+    let mut outcome = ops::perform_all(Job::Move {
+        from: new,
+        to: to.into(),
+    });
+    for step in &mut outcome.steps {
+        // Undoing that means to delete it, and not to put it where nobody ever saw it.
+        if let Step::Moved { to, .. } = step {
+            *step = Step::Created(std::mem::take(to));
+        }
+    }
     outcome
 }
 
@@ -200,7 +214,7 @@ fn write(
         .map(|(number, name)| (number, to.join(name)))
         .collect();
     let mut new: Vec<PathBuf> = wanted.iter().map(|(_, path)| path.clone()).collect();
-    let mut progress = Progress::new(archive.name_of_file());
+    let mut progress = Progress::new(Key::Unpacking, archive.name_of_file());
     let result = archive.unpack(wanted, |done, all| progress.report(done, all));
     drop(progress);
     let mut error = result.error.map(|error| crate::explain(&error));

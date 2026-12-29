@@ -109,11 +109,55 @@ fn speed_of_search() {
         .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     println!("\nin everything below {}", folder.display());
     time("the first search", 1, || find(&folder, "notepad"));
-    for text in ["notepad", "*.dll", "dll", "ä"] {
+    for text in [
+        "notepad",
+        "*.dll",
+        "dll",
+        "ä",
+        ">100mb",
+        "date:week",
+        "*.log date:week",
+    ] {
         time(&format!("{text}, again"), 9, || find(&folder, text));
         let (all, folders) = find(&folder, text);
         println!("  {} found in {folders} folders", all.entries.len());
     }
+}
+
+/// `ARIADNE_TEXT` is what to look for in all files, `ARIADNE_PROFILE` as above.
+#[test]
+#[ignore = "measures, and does not test"]
+fn speed_of_looking_into_files() {
+    let folder = std::env::var_os("ARIADNE_FOLDER")
+        .map_or_else(|| PathBuf::from(r"C:\Windows\INF"), PathBuf::from);
+    let text = std::env::var("ARIADNE_TEXT").unwrap_or_else(|_| "keyboard".into());
+    println!("\nfiles below {} with “{text}” in them", folder.display());
+    let query = format!("content:\"{text}\"");
+    time("all of them", 5, || find(&folder, &query));
+    println!("  {} found", find(&folder, &query).0.entries.len());
+}
+
+/// How large each folder in `ARIADNE_FOLDER` is, with everything in it.
+#[test]
+#[ignore = "measures, and does not test"]
+fn speed_of_folder_sizes() {
+    let folder = std::env::var_os("ARIADNE_FOLDER")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let entries = std::fs::read_dir(&folder).unwrap().flatten();
+    let folders = entries.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+    let names: Vec<_> = folders.map(|entry| entry.file_name()).collect();
+    let measure = || {
+        let (sender, events) = channel();
+        let _search = Search::measure(folder.clone(), names.clone(), 1, Post(sender));
+        events.iter().find_map(|event| match event {
+            Event::Sizes { sizes, done, .. } => done.then(|| sizes.iter().sum::<u64>()),
+            _ => None,
+        })
+    };
+    println!("\n{} folders in {}", names.len(), folder.display());
+    time("the first time", 1, measure);
+    time("again", 9, measure);
+    println!("  {} bytes", measure().unwrap_or_default());
 }
 
 /// A recycle bin with a lot in it, made for this and not the real one.

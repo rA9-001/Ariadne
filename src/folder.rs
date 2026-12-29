@@ -7,6 +7,7 @@ use crate::{
     archive::{self, Archive},
     event::{Event, Post},
     listing::{Listing, verbatim},
+    network,
     places::{self, Place},
     recycle::Bin,
     sort,
@@ -70,12 +71,16 @@ enum Source {
     },
     /// Consists of several folders, one on each drive.
     Bin(Bin),
+    Network,
+    Server(PathBuf),
 }
 
 impl Source {
     fn read(&mut self) -> io::Result<Listing> {
         match self {
             Self::Folder { path, created } => Listing::read(path, *created),
+            Self::Network => Ok(network::computers()),
+            Self::Server(name) => network::shares(name),
             Self::Archive { file, inner, .. } => Archive::of(file)?.list(inner),
             Self::Bin(bin) => bin.read(),
         }
@@ -90,6 +95,20 @@ impl Source {
             Self::Archive { around, .. } if places::is_removable(around) => &[],
             Self::Archive { around, .. } => std::slice::from_ref(around),
             Self::Bin(bin) => bin.folders(),
+            Self::Network | Self::Server(_) => &[],
+        }
+    }
+
+    /// Where a password can help.
+    fn on_network(&self) -> Option<&Path> {
+        match self {
+            Self::Folder { path, .. }
+                if path.as_os_str().as_encoded_bytes().starts_with(br"\\") =>
+            {
+                path.ancestors().last()
+            }
+            Self::Server(name) => Some(name),
+            _ => None,
         }
     }
 }
@@ -107,8 +126,13 @@ impl Folder {
         });
         let folder = Self(signals.clone());
         thread::spawn(move || {
-            let source = if Place::of(&path) == Place::RecycleBin {
+            let place = Place::of(&path);
+            let source = if place == Place::RecycleBin {
                 Source::Bin(Bin::new())
+            } else if place == Place::Network {
+                Source::Network
+            } else if place == Place::Server {
+                Source::Server(path)
             } else if let Some((file, inner)) = archive::split(&path) {
                 let around = file.parent().unwrap_or(&file).into();
                 Source::Archive {
@@ -145,10 +169,18 @@ fn follow(mut source: Source, turn: u64, signals: &Signals, post: &Post) {
         .filter_map(|path| Watch::new(path))
         .collect();
     let mut last = 0;
-    let mut asked = true;
+    let (mut asked, mut is_first) = (true, true);
     loop {
         let started = Instant::now();
-        let result = source.read().map(|mut listing| {
+        let mut result = source.read();
+        if let Err(error) = &result
+            && std::mem::take(&mut is_first)
+            && network::wants_a_password(error)
+            && source.on_network().is_some_and(network::sign_in)
+        {
+            result = source.read();
+        }
+        let result = result.map(|mut listing| {
             sort::by_name(&mut listing);
             listing
         });

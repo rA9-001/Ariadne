@@ -5,7 +5,7 @@
 //! a hundred thousand files costs a hundred thousand small records and not as many strings.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     io,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -47,6 +47,14 @@ impl Entry {
     /// Which of the listing's folders it is in.
     pub fn folder(&self) -> usize {
         self.folder as usize
+    }
+
+    /// Whether it is only in the cloud, so that reading it would download it.
+    pub fn is_away(&self) -> bool {
+        let away = FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        self.attributes & away.0 != 0
     }
 
     /// Folders with an icon of their own carry one of these; everything else in them is ignored.
@@ -379,6 +387,24 @@ impl Listing {
     /// When an entry was created, or 0 if nobody asked.
     pub fn created(&self, index: usize) -> i64 {
         self.created.get(index).copied().unwrap_or(0)
+    }
+
+    /// Takes over how large the folders were the last time, as long as nobody knows better.
+    pub fn remember_sizes(&mut self, before: &Listing) {
+        let folders = before.entries.iter().filter(|entry| entry.is_folder());
+        let sizes: HashMap<&[u16], u64> = folders
+            .map(|entry| (before.name(entry), entry.size))
+            .collect();
+        self.set_sizes(|name, _| sizes.get(name).copied().unwrap_or(0));
+    }
+
+    /// Says how large each folder is, given its name and what was known before.
+    pub fn set_sizes(&mut self, size: impl Fn(&[u16], u64) -> u64) {
+        let names = &self.names;
+        for entry in self.entries.iter_mut().filter(|entry| entry.is_folder()) {
+            let name = &names[entry.name as usize..][..entry.length as usize];
+            entry.size = size(name, entry.size);
+        }
     }
 
     /// Which entry the letter at `place` of the text belongs to. That is not one before `first`.

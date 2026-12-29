@@ -2,6 +2,7 @@
 
 mod archive;
 mod clipboard;
+mod content;
 mod drag;
 mod event;
 mod folder;
@@ -11,7 +12,11 @@ mod icons;
 mod index;
 mod listing;
 mod loc;
+mod mark;
+mod measure;
+mod network;
 mod ops;
+mod pack;
 mod places;
 mod query;
 mod recycle;
@@ -75,6 +80,9 @@ fn clean(base: &Path, text: &str) -> PathBuf {
         return place;
     }
     let text = text.replace('/', "\\");
+    if let Some(name) = network::server(Path::new(&text)) {
+        return format!(r"\\{name}").into();
+    }
     // "C:" alone would be whatever folder was last used on that drive.
     let is_drive = text.len() == 2 && text.ends_with(':');
     let path = if is_drive {
@@ -126,6 +134,10 @@ mod tests {
             Path::new(r"\\nas\films\new")
         );
         assert_eq!(clean(base, "C:/Users/").as_os_str(), r"C:\Users");
+        assert_eq!(clean(base, r"\\nas\").as_os_str(), r"\\nas");
+        assert_eq!(clean(base, "//nas").as_os_str(), r"\\nas");
+        let films = clean(base, r"\\nas\films\");
+        assert_eq!(places::parent(&films), Some(r"\\nas".into()));
         let bin = Path::new(places::RECYCLE_BIN);
         assert_eq!(clean(base, "shell:recyclebinfolder"), bin);
         assert_eq!(clean(base, places::RECYCLE_BIN), bin);

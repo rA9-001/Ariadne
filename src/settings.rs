@@ -15,6 +15,10 @@ pub struct Settings {
     pub hidden: bool,
     /// There is a column that says when a file was created.
     pub created: bool,
+    /// It also says how large folders are.
+    pub sizes: bool,
+    /// Folders with pictures show what they look like.
+    pub previews: bool,
     /// Folders the user put into the sidebar.
     pub pins: Vec<PathBuf>,
     /// The order of the files the last time, if that is to be remembered.
@@ -45,6 +49,8 @@ impl Default for Settings {
             maximized: false,
             hidden: false,
             created: false,
+            sizes: false,
+            previews: false,
             pins: Vec::new(),
             sort: None,
             tabs: None,
@@ -109,6 +115,8 @@ impl Settings {
                 "maximized" => s.maximized = value == "true",
                 "hidden" => s.hidden = value == "true",
                 "created" => s.created = value == "true",
+                "sizes" => s.sizes = value == "true",
+                "previews" => s.previews = value == "true",
                 "pin" => s.pins.push(value.into()),
                 "sort" => {
                     let (by, way) = value.split_once(' ').unwrap_or((value, ""));
@@ -140,6 +148,8 @@ impl Settings {
         line("maximized", self.maximized.to_string());
         line("hidden", self.hidden.to_string());
         line("created", self.created.to_string());
+        line("sizes", self.sizes.to_string());
+        line("previews", self.previews.to_string());
         for pin in &self.pins {
             line("pin", pin.display().to_string());
         }
@@ -169,6 +179,8 @@ mod tests {
             maximized: true,
             hidden: true,
             created: true,
+            sizes: true,
+            previews: true,
             pins: vec![r"C:\a = b".into(), r"\\nas\films".into()],
             sort: Some(Sort {
                 by: Column::Size,

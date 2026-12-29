@@ -17,6 +17,7 @@ use crate::{
 use miniz_oxide::inflate::{
     TINFLStatus,
     core::{DecompressorOxide, decompress, inflate_flags::TINFL_FLAG_HAS_MORE_INPUT},
+    decompress_to_vec_with_limit,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -156,7 +157,7 @@ fn number<const N: usize>(bytes: &[u8], at: usize) -> Option<u64> {
 }
 
 /// Reads until `room` is full or the file ends.
-fn read_at(file: &File, room: &mut [u8], at: u64) -> io::Result<usize> {
+pub fn read_at(file: &File, room: &mut [u8], at: u64) -> io::Result<usize> {
     let mut done = 0;
     while done < room.len() {
         match file.seek_read(&mut room[done..], at + done as u64)? {
@@ -464,6 +465,45 @@ impl Archive {
         Ok(new)
     }
 
+    /// The same for one that nobody will ask for again soon.
+    pub fn once(path: &Path) -> io::Result<Self> {
+        Self::read(path, (0, 0))
+    }
+
+    /// The number of something with this whole path.
+    pub fn number_of(&self, path: &Path) -> Option<u32> {
+        self.find(path.strip_prefix(&self.path).ok()?)
+    }
+
+    /// All files in it with text somebody wrote, if it is a document.
+    pub fn texts(&self) -> impl Iterator<Item = u32> + '_ {
+        let is_text = |item: &Item| {
+            let name = String::from_utf16_lossy(self.name(item)).to_ascii_lowercase();
+            let endings = [".xml", ".xhtml", ".html", ".htm"];
+            !item.is_folder() && endings.iter().any(|ending| name.ends_with(ending))
+        };
+        let items = self.items.iter().zip(0..);
+        items.filter_map(move |(item, number)| is_text(item).then_some(number))
+    }
+
+    /// What is in one of its files, if that is not more than `most`.
+    pub fn load(&self, wanted: u32, most: usize) -> io::Result<Vec<u8>> {
+        let item = &self.items[wanted as usize];
+        if item.is_folder() || item.locked || item.size.max(item.packed) > most as u64 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let file = File::open(verbatim(&self.path).to_os_string())?;
+        let head = read_exactly(&file, 30, item.offset)?;
+        let lengths = number::<2>(&head, 26).zip(number::<2>(&head, 28));
+        let (name, notes) = lengths.ok_or_else(damaged)?;
+        let bytes = read_exactly(&file, item.packed, item.offset + 30 + name + notes)?;
+        match item.method {
+            0 => Ok(bytes),
+            8 => decompress_to_vec_with_limit(&bytes, most).map_err(|_| damaged()),
+            _ => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
+
     fn read(path: &Path, stamp: (u64, u64)) -> io::Result<Self> {
         let file = File::open(verbatim(path).to_os_string())?;
         let (list, base) = contents(&file)?;
@@ -541,9 +581,8 @@ impl Archive {
         above.any(|at| folders.contains(&at))
     }
 
-    fn push(&self, item: &Item, listing: &mut Listing) {
-        let name = self.name(item);
-        listing.push(&Raw::new(name, item.attributes, item.size, item.modified()));
+    fn raw(&self, item: &Item) -> Raw<'_> {
+        Raw::new(self.name(item), item.attributes, item.size, item.modified())
     }
 
     /// What is in a folder of the archive.
@@ -551,7 +590,7 @@ impl Archive {
         let folder = self.find(inner).filter(|&folder| self.is_folder(folder));
         let mut listing = Listing::new(self.path.join(inner));
         for item in self.inside(folder.ok_or_else(gone)?) {
-            self.push(&self.items[item as usize], &mut listing);
+            listing.push(&self.raw(&self.items[item as usize]));
         }
         Ok(listing)
     }
@@ -567,9 +606,9 @@ impl Archive {
             let Some(folder) = folders.get(&item.parent) else {
                 continue;
             };
-            if query.matches(self.name(item)) {
+            if query.takes(&self.raw(item)) {
                 found.enter(folder);
-                self.push(item, &mut found);
+                found.push(&self.raw(item));
             }
             if item.is_folder() {
                 let path = folder.join(self.file_name(number));
@@ -923,7 +962,7 @@ const TABLES: [[u32; 256]; 16] = {
 };
 
 /// The checksum of ZIP files, CRC-32, of what came before and these bytes.
-fn crc(before: u32, bytes: &[u8]) -> u32 {
+pub fn crc(before: u32, bytes: &[u8]) -> u32 {
     let mut sum = !before;
     let (blocks, rest) = bytes.as_chunks::<16>();
     for block in blocks {

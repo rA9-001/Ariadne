@@ -1,22 +1,25 @@
-//! Looks for names in everything below a folder.
+//! Looks for names in everything below a folder, or adds up how large that is.
 //!
 //! Where there is an index, only what changed since the last search is read. A folder that is not
 //! in it is read completely, and is in it from then on.
 
 use crate::{
     archive::{self, Archive},
+    content::Reader,
     event::{Event, Post},
     index::{self, Index, Top, Volume, Writer},
-    listing::{Listing, Raw},
+    listing::{Entry, Listing, Raw},
+    measure::{Folders, Sums},
     query::Query,
     settings, sort,
     walk::{Nobody, Visit, Walk},
 };
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant},
@@ -27,6 +30,8 @@ pub struct Search {
     stop: Arc<AtomicBool>,
     /// Folders looked at so far.
     pub folders: Arc<AtomicU64>,
+    /// Files looked into so far, and how many there are to look into.
+    pub files: Arc<[AtomicU64; 2]>,
     pub running: bool,
 }
 
@@ -43,21 +48,35 @@ const OLD: i64 = 25;
 impl Search {
     /// Looks below each of these folders, one after the other.
     pub fn start(roots: Vec<PathBuf>, text: &str, turn: u64, post: Post) -> Self {
+        Self::begin(roots, Query::new(text), Folders::default(), turn, post)
+    }
+
+    /// Finds out how much is in the folders with these names.
+    pub fn measure(around: PathBuf, names: Vec<OsString>, turn: u64, post: Post) -> Self {
+        let folders = Folders::new(around.clone(), names);
+        Self::begin(vec![around], Query::new(""), folders, turn, post)
+    }
+
+    fn begin(roots: Vec<PathBuf>, query: Query, sums: Folders, turn: u64, post: Post) -> Self {
         let search = Self {
             stop: Arc::default(),
             folders: Arc::default(),
+            files: Arc::default(),
             running: true,
         };
         let task = Task {
             root: PathBuf::new(),
             first: true,
             last: false,
-            query: Query::new(text),
+            query,
+            sums,
             place: settings::cache().filter(|_| !index::sees_mixtures()),
             turn,
             post,
             stop: search.stop.clone(),
             folders: search.folders.clone(),
+            files: search.files.clone(),
+            candidates: Mutex::default(),
         };
         thread::spawn(move || task.run_all(roots));
         search
@@ -77,12 +96,17 @@ struct Task {
     /// There is no other folder after this one.
     last: bool,
     query: Query,
+    /// The folders to measure. If there are any, that is all this is about.
+    sums: Folders,
     /// Where the index is.
     place: Option<PathBuf>,
     turn: u64,
     post: Post,
     stop: Arc<AtomicBool>,
     folders: Arc<AtomicU64>,
+    files: Arc<[AtomicU64; 2]>,
+    /// What is right from outside, if it is also about what is in the files.
+    candidates: Mutex<Listing>,
 }
 
 impl Task {
@@ -100,14 +124,78 @@ impl Task {
     fn run(&self) {
         if let Some((file, inner)) = archive::split(&self.root) {
             let archive = Archive::of(&file).ok();
-            let found = archive.map(|archive| archive.search(&inner, &self.query));
+            let found = archive.as_ref().map(|it| it.search(&inner, &self.query));
+            let found = found.unwrap_or_default();
+            if self.looks_inside() {
+                return self.look_inside(found, archive.as_deref());
+            }
             return self.post.send(Event::Found {
                 turn: self.turn,
-                batch: found.unwrap_or_default(),
+                batch: found,
                 done: true,
                 replace: false,
             });
         }
+        self.look_around();
+        if self.looks_inside() {
+            let candidates = std::mem::take(&mut *self.candidates.lock().unwrap());
+            self.look_inside(candidates, None);
+        }
+    }
+
+    fn looks_inside(&self) -> bool {
+        !self.query.contents().is_empty()
+    }
+
+    /// Keeps the files with the right content, which are all in this archive if there is one.
+    fn look_inside(&self, files: Listing, archive: Option<&Archive>) {
+        let results = Results {
+            holds_back: false,
+            ..Results::new(self, false)
+        };
+        let count = files.entries.len();
+        self.files[1].fetch_add(count as u64, Relaxed);
+        let next = AtomicUsize::new(0);
+        // There is more to compute than for the names, but somebody may want to do something else.
+        let threads = thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(4));
+        thread::scope(|scope| {
+            for _ in 0..threads.min(count) {
+                scope.spawn(|| {
+                    let mut finder = results.finder(None);
+                    let mut reader = Reader::new(self.query.contents(), &self.stop);
+                    while !self.stop.load(Relaxed)
+                        && let number = next.fetch_add(1, Relaxed)
+                        && let Some(entry) = files.entries.get(number)
+                    {
+                        let (path, name) = (files.path(number), files.name(entry));
+                        let is_right = match archive {
+                            Some(archive) => archive.number_of(&path).is_some_and(|number| {
+                                reader.packed(archive, number).unwrap_or(false)
+                            }),
+                            // Some are open in another program, or not for everyone.
+                            None => reader.file(&path, name).unwrap_or(false),
+                        };
+                        if is_right {
+                            let Entry {
+                                attributes,
+                                size,
+                                modified,
+                                ..
+                            } = *entry;
+                            finder.own.enter(files.folder(entry));
+                            finder.own.push(&Raw::new(name, attributes, size, modified));
+                        }
+                        self.files[0].fetch_add(1, Relaxed);
+                        finder.pause();
+                    }
+                });
+            }
+        });
+        results.send(true);
+    }
+
+    /// Goes through all names.
+    fn look_around(&self) {
         // What an old index says is on display, and is being checked.
         let mut early = false;
         loop {
@@ -141,7 +229,7 @@ impl Task {
                     return;
                 }
                 // Replacing it would also take away what was found before.
-                if !known.current && !early && self.first {
+                if !known.current && !early && self.first && !self.looks_inside() {
                     let results = Results::new(self, false);
                     walk.below(&self.root, volume.id, 0, || results.finder(None));
                     early = results.send(false) > 0;
@@ -203,7 +291,11 @@ struct Results<'a> {
     task: &'a Task,
     /// Everything comes at once, and takes the place of what is on display.
     check: bool,
+    /// These are not the results yet, but only files to look into.
+    holds_back: bool,
     found: Mutex<(Listing, Instant)>,
+    /// How much is in each folder that is measured.
+    totals: Vec<AtomicU64>,
 }
 
 impl<'a> Results<'a> {
@@ -211,7 +303,9 @@ impl<'a> Results<'a> {
         Self {
             task,
             check,
+            holds_back: task.looks_inside(),
             found: Mutex::new((Listing::default(), Instant::now())),
+            totals: (0..task.sums.len()).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
@@ -223,10 +317,29 @@ impl<'a> Results<'a> {
             last: Instant::now(),
             name: Vec::new(),
             around: None,
+            sums: self.measures().then(|| {
+                let folders = &self.task.sums;
+                Sums::new(folders, &self.totals)
+            }),
         }
     }
 
+    fn measures(&self) -> bool {
+        !self.totals.is_empty()
+    }
+
     fn post(&self, mut batch: Listing, done: bool) {
+        if self.measures() {
+            let sizes = self.totals.iter().map(|total| total.load(Relaxed));
+            return self.task.post.send(Event::Sizes {
+                turn: self.task.turn,
+                sizes: sizes.collect(),
+                done,
+            });
+        }
+        if self.holds_back {
+            return self.task.candidates.lock().unwrap().append(batch);
+        }
         sort::by_name(&mut batch);
         self.task.post.send(Event::Found {
             turn: self.task.turn,
@@ -239,7 +352,7 @@ impl<'a> Results<'a> {
     /// Hands over what is left. Returns how many that were.
     fn send(self, done: bool) -> usize {
         let batch = std::mem::take(&mut self.found.lock().unwrap().0);
-        let count = batch.entries.len();
+        let count = batch.entries.len() + self.totals.len();
         if done || count > 0 {
             self.post(batch, done);
         }
@@ -256,6 +369,8 @@ struct Finder<'a> {
     name: Vec<u16>,
     /// The folder around the last one with something in it. The next one is often there as well.
     around: Option<(u32, PathBuf)>,
+    /// Set if nothing is looked for, but only added up.
+    sums: Option<Sums<'a>>,
 }
 
 impl Finder<'_> {
@@ -277,7 +392,13 @@ impl Finder<'_> {
 
     fn pass_on(&mut self) {
         self.last = Instant::now();
-        if self.own.entries.is_empty() {
+        // Reading files takes so long that somebody wants to see how far it is.
+        let says_more =
+            self.results.measures() || self.results.task.looks_inside() && !self.results.holds_back;
+        if let Some(sums) = &mut self.sums {
+            sums.pass_on();
+        }
+        if self.own.entries.is_empty() && !says_more {
             return;
         }
         let mut found = self.results.found.lock().unwrap();
@@ -293,13 +414,19 @@ impl Finder<'_> {
 
 impl Visit for Finder<'_> {
     fn read(&mut self, folder: &Path, raw: &Raw) {
-        if self.results.task.query.matches(raw.name) {
+        if let Some(sums) = &mut self.sums {
+            return sums.read(folder, raw);
+        }
+        if self.results.task.query.takes(raw) {
             self.own.enter(folder);
             self.own.push(raw);
         }
     }
 
     fn known(&mut self, index: &Index, at: u32, top: &Top) {
+        if let Some(sums) = &mut self.sums {
+            return sums.known(index, at, top);
+        }
         let query = &self.results.task.query;
         let folder = index.folder(at);
         let (items, names) = (index.items(&folder), index.names(&folder));
@@ -314,10 +441,16 @@ impl Visit for Finder<'_> {
                 None => return,
             }
             let item = &items[next];
+            let is_folder = next < folder.children as usize;
+            // Most are too small or too old. When a folder was changed is not known here.
+            if !is_folder && !query.may_take(item.attributes, item.size, item.modified) {
+                next += 1;
+                continue;
+            }
             index.name(&folder, item, &mut self.name);
             if query.matches(&self.name) {
                 let mut modified = item.modified;
-                if next < folder.children as usize {
+                if is_folder {
                     let child = folder.first + next as u32;
                     let known = index.folder(child);
                     let now = self.volume.filter(|_| index.is_changed(child));
@@ -325,13 +458,17 @@ impl Visit for Finder<'_> {
                         .and_then(|volume| volume.modified(known.id))
                         .unwrap_or(known.modified);
                 }
-                if !entered {
-                    let path = self.path(index, at, top);
-                    self.own.enter(&path);
-                    entered = true;
+                let name = std::mem::take(&mut self.name);
+                let raw = Raw::new(&name, item.attributes, item.size, modified);
+                if query.takes(&raw) {
+                    if !entered {
+                        let path = self.path(index, at, top);
+                        self.own.enter(&path);
+                        entered = true;
+                    }
+                    self.own.push(&raw);
                 }
-                let raw = Raw::new(&self.name, item.attributes, item.size, modified);
-                self.own.push(&raw);
+                self.name = name;
             }
             next += 1;
         }
@@ -419,11 +556,14 @@ mod tests {
             first: true,
             last: true,
             query: Query::new(text),
+            sums: Folders::default(),
             place: Some(place.to_path_buf()),
             turn: 1,
             post: Post(post),
             stop: Arc::default(),
             folders: Arc::default(),
+            files: Arc::default(),
+            candidates: Mutex::default(),
         };
         (task, events)
     }
@@ -453,6 +593,112 @@ mod tests {
         let (task, events) = task(root, place, text);
         task.run();
         result(&events).0
+    }
+
+    #[test]
+    fn folders_are_as_large_as_what_is_in_them() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let (base, root, place) = folders("measure");
+        let names = ["a", "b", "empty", "ä 日本"];
+        for name in names {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let write = |name: &str, size: usize| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0; size]).unwrap();
+        };
+        write("beside", 5000);
+        write(r"a\1", 1);
+        write(r"a\b\2", 20);
+        write(r"a\b\c\3", 300);
+        write(r"b\a\4", 4000);
+        write(r"ä 日本\5\6\7", 7);
+        let measure = |around: &Path, names: &[&str], index: bool| {
+            let (mut task, events) = task(around, &place, "");
+            let names = names.iter().map(OsString::from).collect();
+            task.sums = Folders::new(around.into(), names);
+            if !index {
+                task.place = None;
+            }
+            task.run();
+            let Some(Event::Sizes { sizes, done, .. }) = events.try_iter().last() else {
+                panic!("something else");
+            };
+            assert!(done);
+            sizes
+        };
+        assert_eq!(measure(&root, &names, false), [321, 4000, 0, 7]);
+        for _ in 0..3 {
+            assert_eq!(measure(&root, &names, true), [321, 4000, 0, 7]);
+            assert_eq!(measure(&root.join("a"), &["b"], true), [320]);
+            assert_eq!(measure(&base, &["root"], false), [9328]);
+        }
+        // Only what changed is read again.
+        write(r"a\b\c\3", 100);
+        write(r"b\new\5", 1000);
+        fs::remove_dir_all(root.join("ä 日本").join("5")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(measure(&root, &names, true), [121, 5000, 0, 0]);
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn size_date_and_content_are_right_with_and_without_an_index() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let (base, root, place) = folders("conditions");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let write = |name: &str, text: &[u8]| fs::write(root.join(name), text).unwrap();
+        write("large.txt", &[&vec![b'.'; 3 << 20][..], b"Needle"].concat());
+        write("small.txt", b"a needle");
+        write(r"sub\other.txt", b"nothing");
+        write(r"sub\needle.jpg", b"needle");
+        write(r"sub\wide.txt", b"\xFF\xFEn\0e\0e\0d\0l\0e\0");
+        let documents = [(
+            "word/document.xml",
+            "<w:p><w:t>nee</w:t><w:t>dle</w:t></w:p>",
+        )];
+        write(r"sub\report.docx", &archive::tests::zip(&documents));
+        write(
+            "packed.zip",
+            &archive::tests::zip(&[("a/b.txt", "needle"), ("c.txt", "no")]),
+        );
+        let old = fs::File::options()
+            .write(true)
+            .open(root.join(r"sub\other.txt"))
+            .unwrap();
+        let year = Duration::from_secs(400 * 24 * 60 * 60);
+        old.set_modified(std::time::SystemTime::now() - year)
+            .unwrap();
+        drop(old);
+        let names = |root: &Path, text: &str| {
+            let files = search(root, &place, text);
+            let names = files
+                .keys()
+                .map(|path| path.strip_prefix(root).unwrap().display());
+            names
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        // The first one makes the index, and the others use it.
+        for _ in 0..3 {
+            let all = r"large.txt small.txt sub\report.docx sub\wide.txt";
+            assert_eq!(names(&root, "content:needle"), all);
+            assert_eq!(names(&root, ">1mb"), "large.txt");
+            assert_eq!(names(&root, "txt date:<week"), r"sub\other.txt");
+            assert_eq!(
+                names(&root, "inhalt:needle <1kb *.txt"),
+                r"small.txt sub\wide.txt"
+            );
+            assert_eq!(names(&root, "content:needle content:\"a n\""), "small.txt");
+            assert_eq!(names(&root, "content:missing"), "");
+        }
+        let packed = root.join("packed.zip");
+        assert_eq!(names(&packed, "content:needle"), r"a\b.txt");
+        assert_eq!(names(&packed, "<3b"), "c.txt");
+        fs::remove_dir_all(base).unwrap();
     }
 
     /// Files with several names. What a folder says about their size can be out of date, because

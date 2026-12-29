@@ -222,14 +222,13 @@ impl App {
                 let mut area = self.layout.search;
                 area.cut_left(self.px(30));
                 let cross = self.area(Hit::ClearSearch);
-                area.r = if cross.is_empty() {
-                    area.r - self.px(8)
-                } else {
-                    cross.l - self.px(2)
-                };
+                let next = [cross, self.area(Hit::Conditions)];
+                let next = next.into_iter().find(|button| !button.is_empty());
+                area.r = next.map_or(area.r, |button| button.l) - self.px(2);
                 area
             }
             Kind::Rename(..) => match self.renaming() {
+                Some(position) if self.tab().previews => self.picture(position).1,
                 Some(position) => {
                     let mut line = self.line(position);
                     line.r = self.layout.columns[0].1.r - self.px(6);

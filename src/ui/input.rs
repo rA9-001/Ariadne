@@ -1,6 +1,13 @@
 //! What the mouse and the keyboard do.
 
-use super::{App, edit::Kind, layout::Hit, modal::Later, view::How, with};
+use super::{
+    App,
+    edit::Kind,
+    layout::{Hit, SCROLL},
+    modal::Later,
+    view::How,
+    with,
+};
 use crate::{
     archive,
     gfx::{Font, Rect},
@@ -154,7 +161,7 @@ impl App {
     }
 
     fn stretch_band(&mut self, x: i32, y: i32) {
-        let (list, row) = (self.layout.list, self.row());
+        let (list, row, scroll) = (self.layout.list, self.row(), self.px(SCROLL));
         // Beyond the edge, the list follows, the faster the further away.
         let beyond = (y - list.b).max(0) - (list.t - y).max(0);
         if beyond != 0 {
@@ -174,7 +181,15 @@ impl App {
         *to = (x, y);
         let (first, last) = (from.1.min(y) / row, from.1.max(y) / row + 1);
         let view = &mut self.tabs[self.active].view;
-        view.band(before, first as usize, last as usize);
+        let across = view.across.max(1);
+        let width = ((list.w() - scroll) / across as i32).max(1);
+        let (left, right) = (from.0.min(x) - list.l, from.0.max(x) - list.l);
+        let (left, right) = ((left / width) as usize, (right / width) as usize);
+        view.band(before, |position| {
+            let (line, column) = (position / across, position % across);
+            (first as usize..last as usize).contains(&line)
+                && (across == 1 || (left..=right).contains(&column))
+        });
         self.redraw_list();
     }
 
@@ -261,7 +276,7 @@ impl App {
             Hit::Pin(i) => Press::Pin(i, false),
             Hit::Item(position) => {
                 let selected = self.tab().view.is_selected(position);
-                let on_name = self.tab().shows_drives() || self.is_on_name(position, x);
+                let on_name = self.tab().has_tiles() || self.is_on_name(position, x);
                 let view = &mut self.tab_mut().view;
                 let plain = how == How::Alone;
                 if !(plain && selected) {
@@ -361,6 +376,11 @@ impl App {
             Hit::Path => self.edit_path(),
             Hit::Search => self.edit_search(),
             Hit::ClearSearch => self.clear_search(),
+            Hit::Conditions => {
+                let area = self.area(hit);
+                self.later
+                    .push(Later::Conditions(self.on_screen(area.l, area.b)));
+            }
             Hit::Column(column) => self.sort_by(column),
             Hit::Restore => self.restore(),
             Hit::Unpack if self.tab().error.is_none() => self.unpack(),
@@ -457,8 +477,10 @@ impl App {
             _ if tab.search.is_some() => selected.then_some(Later::FileMenu(at)),
             (Place::Folder, true) => Some(Later::FileMenu(at)),
             (Place::Folder, false) => Some(Later::FolderMenu(at)),
-            (Place::Computer, true) => self.focused_path().map(|path| Later::PlaceMenu(path, at)),
-            (Place::Computer, false) => None,
+            (Place::Computer | Place::Network | Place::Server, true) => {
+                self.focused_path().map(|path| Later::PlaceMenu(path, at))
+            }
+            (Place::Computer | Place::Network | Place::Server, false) => None,
             (Place::RecycleBin, _) => Some(Later::DeletedMenu(at)),
         };
         self.later.extend(menu);
@@ -561,6 +583,34 @@ impl App {
         self.tabs.iter_mut().for_each(|tab| forget(&mut tab.order));
         let tab = self.tab();
         if tab.target().is_some() && tab.search.is_none() {
+            self.read();
+        }
+        self.redraw_all();
+    }
+
+    /// Shows what pictures and videos look like, or not any more.
+    pub fn toggle_previews(&mut self) {
+        let previews = !self.settings.previews;
+        self.settings
+            .change(|settings| settings.previews = previews);
+        for tab in &mut self.tabs {
+            tab.choose_previews(previews);
+        }
+        self.arrange();
+        if let Some(focus) = self.tab().view.focus {
+            self.reveal(focus);
+        }
+        self.redraw_all();
+    }
+
+    /// Finds out how large folders are, or not any more.
+    pub fn toggle_sizes(&mut self) {
+        let sizes = !self.settings.sizes;
+        self.settings.change(|settings| settings.sizes = sizes);
+        let tab = self.tab_mut();
+        tab.measure = None;
+        if tab.target().is_some() && tab.search.is_none() {
+            tab.listing.set_sizes(|_, _| 0);
             self.read();
         }
         self.redraw_all();
@@ -828,7 +878,8 @@ impl App {
         // Drives that can be ejected are not watched, so this is the moment to look again.
         // The same goes for how much is on a drive, which only matters where it is shown.
         let tab = self.tab();
-        let look = tab.shows_drives() || tab.address().is_some_and(places::is_removable);
+        let on_drive = tab.address().filter(|_| !tab.shows_network());
+        let look = tab.shows_drives() || on_drive.is_some_and(places::is_removable);
         if active && !tab.loading && look {
             self.refresh_and_select(Vec::new());
         }

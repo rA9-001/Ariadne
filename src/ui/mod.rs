@@ -17,6 +17,7 @@ use crate::{
     icons::Icons,
     listing::Listing,
     loc::{Key, t, tf},
+    mark,
     ops::{self, Deleted, History, Job, Name, Numbered, Step},
     places::{self, Drive, Known, Place},
     search::Search,
@@ -172,6 +173,11 @@ pub fn run(target: Option<(PathBuf, Option<PathBuf>)>, settings: Settings) {
     let (sender, events) = channel();
     let post = Post(sender);
     let is_main = target.is_none();
+    // Only a folder by itself may be missing the file that somebody wants to show in it.
+    let asked = match &target {
+        Some((folder, None)) if folder.is_absolute() => Some((folder.clone(), post.clone())),
+        _ => None,
+    };
     let Tabs { mut paths, active } = settings
         .tabs
         .clone()
@@ -246,8 +252,16 @@ pub fn run(target: Option<(PathBuf, Option<PathBuf>)>, settings: Settings) {
     // None of this is needed for the first picture.
     let _ = unsafe { OleInitialize(None) };
     drag::register(window);
-    thread::spawn(|| {
-        Takeover::default().repair();
+    thread::spawn(move || {
+        let takeover = Takeover::default();
+        takeover.repair();
+        if let Some((folder, post)) = asked
+            // So that it can be tried without changing what opens folders on this PC.
+            && (takeover.is_on() || cfg!(debug_assertions))
+            && let Some(window) = event::window()
+        {
+            mark::offer(window, &folder, &post);
+        }
         archive::tidy_up();
     });
 
@@ -261,6 +275,7 @@ pub fn run(target: Option<(PathBuf, Option<PathBuf>)>, settings: Settings) {
         }
     }
     APP.take();
+    mark::withdraw();
 }
 
 impl Going {
@@ -429,6 +444,7 @@ impl App {
 
     fn refresh(&mut self) {
         self.icons.forget_files();
+        self.tab_mut().measure = None;
         self.refresh_and_select(Vec::new());
         self.redraw_all();
     }
@@ -446,7 +462,8 @@ impl App {
     fn show_tab(&mut self, index: usize) {
         self.edit = None;
         // Nobody looks at the other tabs, so nothing has to keep them up to date.
-        self.tab_mut().folder = None;
+        let tab = self.tab_mut();
+        (tab.folder, tab.measure) = (None, None);
         self.active = index;
         self.shown();
     }
@@ -519,7 +536,7 @@ impl App {
             Place::Folder | Place::Archive => vec![self.tab().path.clone()],
             Place::Computer => places::searchable(&self.drives),
             // Nothing is below it.
-            Place::RecycleBin => return,
+            Place::RecycleBin | Place::Network | Place::Server => return,
         };
         if self.tab().query.trim().is_empty() || roots.is_empty() {
             return;
@@ -531,6 +548,23 @@ impl App {
         tab.turn = turn;
         tab.start_search(search);
         self.redraw_all();
+    }
+
+    /// Adds something to what is looked for, with the part selected that can be changed.
+    fn add_condition(&mut self, text: &str) {
+        let mut query = self.tab().query.trim_end().to_string();
+        if !query.is_empty() {
+            query.push(' ');
+        }
+        let value = text.find(['>', ':']).map_or(0, |at| at + 1);
+        // Between the quotation marks there is nothing yet.
+        let value = value + text[value..].starts_with('"') as usize;
+        let start = query.encode_utf16().count() as i32 + value as i32;
+        let end = start + text[value..].trim_end_matches('"').len() as i32;
+        query.push_str(text);
+        self.edit = None;
+        self.filter(query.clone());
+        self.begin_edit(Kind::Search, &query, (start, end));
     }
 
     fn clear_search(&mut self) {
@@ -650,6 +684,15 @@ impl App {
     fn unpack(&mut self) {
         if let Some((file, _)) = archive::split(&self.tab().path) {
             self.start(Job::Unpack(file));
+        }
+    }
+
+    /// Packs these into a new ZIP file, in the folder on display.
+    fn pack(&mut self, from: Vec<PathBuf>) {
+        let around = || from.first()?.parent();
+        if let Some(to) = self.tab().target().or_else(around) {
+            let to = to.into();
+            self.start(Job::Pack { from, to });
         }
     }
 
@@ -871,6 +914,17 @@ impl App {
                 tab.found(batch, done, replace, self.settings.hidden);
                 self.redraw_list();
             }
+            Event::Sizes { turn, sizes, done } => {
+                let Some(tab) = self.tabs.iter_mut().find(|tab| tab.turn == turn) else {
+                    return;
+                };
+                tab.measured(sizes, done, self.settings.hidden);
+                if done {
+                    // Something may have changed in the meantime.
+                    tab.measure(&self.post);
+                }
+                self.redraw_list();
+            }
             Event::Icon(icon) => {
                 self.icons.insert(icon);
                 self.redraw(self.layout.list);
@@ -891,6 +945,12 @@ impl App {
                 self.job_done();
             }
             Event::Go(path) => self.go(path),
+            Event::Mark(paths) => {
+                // Unless the user went somewhere else in the meantime.
+                if paths[0].parent() == Some(&self.tab().path) {
+                    self.refresh_and_select(paths);
+                }
+            }
         }
     }
 
@@ -928,8 +988,16 @@ impl App {
                     }
                 }
                 let wanted = !tab.wanted.is_empty();
+                let measures = self.settings.sizes && tab.target().is_some();
+                if measures {
+                    listing.remember_sizes(&tab.listing);
+                }
                 tab.error = None;
                 tab.fill(listing, hidden);
+                tab.choose_previews(self.settings.previews);
+                if measures {
+                    tab.measure(&self.post);
+                }
                 if index == self.active {
                     if let Some(focus) = self.tab().view.focus.filter(|_| wanted) {
                         self.arrange();
@@ -1011,7 +1079,8 @@ impl App {
         if self.settings.pins.iter().any(|pin| pin == path) {
             Some(Key::Unpin)
         } else {
-            (!is_there && Place::of(path) == Place::Folder).then_some(Key::Pin)
+            let place = Place::of(path);
+            (!is_there && matches!(place, Place::Folder | Place::Server)).then_some(Key::Pin)
         }
     }
 
@@ -1059,7 +1128,7 @@ impl App {
         let folder = |path: &Path| match Place::of(path) {
             Place::Folder => Some(drag::Place::Folder(path.to_path_buf())),
             Place::RecycleBin => Some(drag::Place::RecycleBin),
-            Place::Computer | Place::Archive => None,
+            Place::Computer | Place::Archive | Place::Network | Place::Server => None,
         };
         let tab = self.tab();
         let inside = |hit| {
