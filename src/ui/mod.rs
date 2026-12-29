@@ -608,14 +608,16 @@ impl App {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::Listed { turn, result } => self.listed(turn, result),
-            Event::Found { turn, batch, done } => {
+            Event::Found {
+                turn,
+                batch,
+                done,
+                replace,
+            } => {
                 let Some(tab) = self.tabs.iter_mut().find(|tab| tab.turn == turn) else {
                     return;
                 };
-                tab.extend(batch);
-                if done {
-                    tab.finish_search(self.settings.hidden);
-                }
+                tab.found(batch, done, replace, self.settings.hidden);
                 self.redraw_list();
             }
             Event::Icon(icon) => {

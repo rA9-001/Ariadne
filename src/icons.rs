@@ -116,7 +116,7 @@ impl Icons {
         let extension: Vec<u16> = listing
             .extension(entry)
             .iter()
-            .map(|&c| crate::search::lower(c))
+            .map(|&c| crate::query::lower(c))
             .collect();
         const OWN: [&str; 10] = [
             "exe",

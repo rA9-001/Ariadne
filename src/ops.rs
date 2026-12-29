@@ -8,7 +8,7 @@
 use crate::{
     event::{Event, Post},
     listing::long,
-    search::lower,
+    query::lower,
 };
 use std::{
     cell::RefCell,

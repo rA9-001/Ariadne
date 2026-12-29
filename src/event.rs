@@ -28,6 +28,8 @@ pub enum Event {
         turn: u64,
         batch: Listing,
         done: bool,
+        /// This is everything, and what is on display was only right some time ago.
+        replace: bool,
     },
     Icon(icons::Loaded),
     Drives(Vec<Drive>),

@@ -4,7 +4,8 @@ use super::view::View;
 use crate::{
     folder::Folder,
     listing::Listing,
-    search::{Query, Search},
+    query::Query,
+    search::Search,
     sort::{self, Sort},
 };
 use std::path::{Path, PathBuf};
@@ -149,25 +150,31 @@ impl Tab {
         }
     }
 
-    /// Adds what a search found, in the order of the names. While it runs, new results are put at the end, so that nothing
-    /// moves away under the mouse.
-    pub fn extend(&mut self, batch: Listing) {
+    /// Takes over what a search found, which is in the order of the names.
+    pub fn found(&mut self, batch: Listing, done: bool, replace: bool, hidden: bool) {
+        if let Some(search) = &mut self.search {
+            search.running = !done;
+        }
+        if replace {
+            return self.fill(batch, hidden);
+        }
+        if self.listing.entries.is_empty() {
+            self.listing = batch;
+            return self.arrange(hidden);
+        }
         let first = self.listing.entries.len() as u32;
         self.listing.append(batch);
+        // New results are put at the end, so that nothing moves away under the mouse.
         let all = self.listing.entries.len() as u32;
         let mut new: Vec<u32> = (first..all).collect();
         sort::sort(&self.listing, &mut new, self.sort);
         let order = self.view.order.iter().copied().chain(new).collect();
         self.view.show(order, all as usize);
-    }
-
-    /// Nothing is added any more, so everything can take its place.
-    pub fn finish_search(&mut self, hidden: bool) {
-        if let Some(search) = &mut self.search {
-            search.running = false;
+        if done {
+            // Nothing is added any more, so everything can take its place.
+            self.view.renumber(&sort::by_name(&mut self.listing));
+            self.arrange(hidden);
         }
-        self.view.renumber(&sort::by_name(&mut self.listing));
-        self.arrange(hidden);
     }
 
     /// Makes room for the results of a search.
@@ -184,13 +191,14 @@ impl Tab {
         let query = Query::new(&self.query);
         let listing = &self.listing;
         // The results of a search match already.
-        let all = self.search.is_some() || query.is_empty();
-        let shown = |&index: &u32| {
-            let entry = &listing.entries[index as usize];
-            (hidden || self.search.is_some() || !entry.is_hidden())
-                && (all || query.matches(listing.name(entry)))
+        let mut order = if self.search.is_some() || query.is_empty() {
+            (0..listing.entries.len() as u32).collect()
+        } else {
+            query.filter(listing)
         };
-        let mut order: Vec<u32> = (0..listing.entries.len() as u32).filter(shown).collect();
+        if !hidden && self.search.is_none() {
+            order.retain(|&index| !listing.entries[index as usize].is_hidden());
+        }
         sort::sort(listing, &mut order, self.sort);
         self.view.show(order, self.listing.entries.len());
     }
@@ -219,7 +227,7 @@ impl Tab {
             .view
             .focus
             .map_or(0, |focus| if stay { focus } else { focus + 1 });
-        let lower = crate::search::lower;
+        let lower = crate::query::lower;
         (0..count).map(|i| (first + i) % count).find(|&position| {
             let name = self
                 .listing
@@ -296,6 +304,37 @@ mod tests {
         assert_eq!(find(&tab, "be", true), Some(1));
         assert_eq!(find(&tab, "bet", true), Some(2));
         assert_eq!(find(&tab, "x", true), None);
+    }
+
+    #[test]
+    fn results_come_bit_by_bit_and_the_selection_stays() {
+        let results = |names: &[&str]| {
+            let mut batch = Listing::new(PathBuf::from("x"));
+            names.iter().for_each(|name| batch.push_file(name));
+            batch
+        };
+        let names = |tab: &Tab| -> Vec<String> {
+            let entries = (0..tab.view.len()).map(|i| &tab.listing.entries[tab.view.entry(i)]);
+            entries
+                .map(|entry| String::from_utf16_lossy(tab.listing.name(entry)))
+                .collect()
+        };
+        let mut tab = tab(&["old"]);
+        tab.listing = Listing::default();
+        tab.view = View::default();
+        tab.found(results(&["d", "f"]), false, false, false);
+        tab.view.select(1, super::super::view::How::Alone);
+        tab.found(results(&["a", "e"]), false, false, false);
+        assert_eq!(names(&tab), ["d", "f", "a", "e"]);
+        tab.found(results(&["b"]), true, false, false);
+        assert_eq!(names(&tab), ["a", "b", "d", "e", "f"]);
+        assert_eq!((focused(&tab).as_str(), tab.view.count()), ("f", 1));
+        // What an old index said is replaced by what there is.
+        tab.found(results(&["c", "f", "g"]), true, true, false);
+        assert_eq!(names(&tab), ["c", "f", "g"]);
+        assert_eq!((focused(&tab).as_str(), tab.view.count()), ("f", 1));
+        tab.found(results(&["c"]), true, true, false);
+        assert_eq!((tab.view.focus, tab.view.count()), (None, 0));
     }
 
     #[test]

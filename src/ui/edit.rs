@@ -112,14 +112,14 @@ impl Edit {
         let Ok(listing) = Listing::read(&base.join(folder)) else {
             return;
         };
-        let start: Vec<u16> = start.encode_utf16().map(crate::search::lower).collect();
+        let start: Vec<u16> = start.encode_utf16().map(crate::query::lower).collect();
         let mut names: Vec<String> = listing
             .entries
             .iter()
             .filter(|entry| entry.is_folder())
             .map(|entry| listing.name(entry))
             .filter(|name| {
-                let name = name.iter().map(|&c| crate::search::lower(c));
+                let name = name.iter().map(|&c| crate::query::lower(c));
                 name.take(start.len()).eq(start.iter().copied())
             })
             .map(String::from_utf16_lossy)

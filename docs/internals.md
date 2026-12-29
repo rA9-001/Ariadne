@@ -35,10 +35,11 @@ nothing else to do:
 | | First | Now |
 | --- | --- | --- |
 | Open the folder | 106 ms | 85 ms |
-| Sort by type, from the click until it is drawn | 507 ms | 10 ms |
-| Sort by date | 34 ms | 10 ms |
-| Sort by size | 35 ms | 5 ms |
-| Sort by name | 33 ms | 4 ms |
+| Sort by type, from the click until it is drawn | 460 ms | 6 ms |
+| Sort by date | 24 ms | 5 ms |
+| Sort by size | 32 ms | 4 ms |
+| Sort by name | 31 ms | 3 ms |
+| Filter, from the first letter until it is drawn | 33 ms | 3 ms |
 | Memory (private) | 25.9 MB | 15.6 MB |
 
 The processor time for opening a folder has stayed the same, about 0.1 s for `System32`. Half of
@@ -55,21 +56,67 @@ What made the difference:
   which take more memory than the names, are gone, and sorting by another column never looks at a
   name again.
 - **Types are compared once.** There are far fewer of them than files, so each gets a number.
+- **Numbers are not compared at all.** Dates, sizes and types are dealt out by their digits, eleven
+  bits at a time, and only as many as they differ in.
+- **The filter does not look at names one by one.** All of them are one text, and it looks at 16
+  letters at once for the word that is in the fewest names. For 100,000 names and three words that
+  takes 0.5 ms instead of 11 ms.
 
-Searching everything below `C:\Windows`, 233,000 names in 60,800 folders that Windows has in its
-cache already:
+What is left of these times is mostly drawing.
+
+## Searching
+
+Everything below `C:\Windows`, 233,000 names in 60,800 folders that Windows has in its cache
+already, from pressing `Enter` until all results are on display:
 
 | | |
 | --- | --- |
-| Ariadne | 1.3 s |
 | `dir /s /b` | 13.6 s |
+| Ariadne, for the first time | 0.86 s |
+| Again, 81 results | 0.016 s |
+| Again, 50,000 results | 0.044 s |
 
-Ten threads do that on a processor with ten cores and twenty threads. Twenty took 1.55 s, because
-opening folders is work for the file system, where two threads on a core wait for each other.
+The first search is as fast as it gets. Opening sixty thousand folders takes Windows most of a
+second, no matter which of its functions is asked, and with how many threads. Ten of them do it on a
+processor with ten cores and twenty threads. Twenty took longer, because opening folders is work
+for the file system, where two threads on a core wait for each other.
 
-Measured, and left out because it did not help: a larger buffer for reading folders, building for
-speed instead of size, other ways to ask Windows for icons, and loading the icon of folders before
-anything needs it.
+So the way to be faster is not to open them again:
+
+- **A search leaves behind what it saw**, one file per drive in `%LocalAppData%\Ariadne`. The next
+  one looks through that. Windows only loads the parts of the file that are needed, and they count
+  as its cache and not as memory of Ariadne.
+- **NTFS keeps a journal of all changes**, and everybody may read which folder each one was in. That
+  takes a few milliseconds. Only the folders it names are read again. There is no service that has to
+  run in between, and no administrator is needed.
+- **The journal only goes back so far.** That depends on how much happens on the drive. On the PC
+  used here, which is never at rest, it was seven hours. If the last search was before that, what
+  the file says is on display at once, while all folders are read again. Then the results are
+  replaced.
+- **A search that is stopped keeps what it has read**, and the next one goes on from there. When the
+  window is closed in the middle of it, nothing is left behind.
+
+The file is only a cache. Without it, or if it is damaged, the folders are read. For 3.4 million
+names it has 195 MB, and writing it takes up to 70 MB of memory for those seven seconds.
+
+Some things follow from this:
+
+- The size and date of a file that a program is still writing to can be those of the last search.
+  They are right as soon as the program closes it.
+- Network drives and other file systems have no such journal, so every search there reads all
+  folders.
+- The same goes for an Ariadne that was started by an app from the Store. Windows shows it private
+  files of that app within `AppData`, which the journal knows nothing about.
+
+`ARIADNE_PROFILE` names a folder for the file and the settings, to try something without touching
+the real ones. With it, `cargo test --release speed_of_search -- --ignored --nocapture` times the
+search, and `cargo test --release a_real_folder -- --ignored --nocapture` compares what it finds with
+and without the file.
+
+## What did not help
+
+Measured, and left out: a larger buffer for reading folders, building for speed instead of size,
+other ways to ask Windows for icons, and loading the icon of folders before anything needs it.
 
 ## Memory
 
@@ -119,4 +166,4 @@ same as the menu. `ariadne.exe <folder>` opens a folder, and `ariadne.exe /selec
 file in its folder.
 
 Settings are in `%AppData%\Ariadne\settings.txt`. To remove Ariadne, turn the takeover off, then
-delete the executable and this folder.
+delete the executable, this folder and `%LocalAppData%\Ariadne`.

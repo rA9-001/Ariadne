@@ -3,7 +3,7 @@
 > *Ariadne* (Ἀριάδνη) — the princess of Crete who gave Theseus a thread before he went into the
 > labyrinth. He found his way back along it, and so could everybody after him.
 
-A file explorer for Windows that opens instantly. One 600 KB executable, no installer, no
+A file explorer for Windows that opens instantly. One 700 KB executable, no installer, no
 runtime, and nothing in it that you do not need every day.
 
 <img src="docs/ariadne.png" alt="The Ariadne window: tabs on top, the path underlined by a red thread, places and drives on the left, and a list of files" width="780">
@@ -40,7 +40,9 @@ The red thread shows the way you came: click any part of the path to go back the
 | `Ctrl+H` | Hidden files |
 | `Alt+Enter` | Properties |
 
-A search takes several words in any order, and `*` and `?`: `invoice 2026 *.pdf`.
+A search takes several words in any order, and `*` and `?`: `invoice 2026 *.pdf`. The first one in
+a place reads every folder below it. From then on Windows can say which folders have changed, and
+only those are read again.
 
 A right click opens the menu of Windows, with the entries of all your programs. Ariadne is in
 English or German, dark or light, like your Windows.
@@ -61,8 +63,17 @@ Measured against the Windows Explorer on the same PC, taking turns, with the sam
 While nothing happens, Ariadne takes no processor time at all. Repeat the measurement on your own PC
 with [`docs/measure.ps1`](docs/measure.ps1).
 
-There is not much left to gain: on this PC, a window with nothing in it is there less than 10 ms
-earlier. [How it gets there](docs/internals.md)
+From pressing `Enter` until all results are on display:
+
+| Search everything below | First time | After that |
+| --- | --- | --- |
+| `C:\Windows`, 230,000 files and folders | 0.86 s | 0.02 s |
+| `C:\`, 3.4 million files and folders | 7 s | 0.05 s |
+
+For that, Ariadne keeps a list of the names it has seen, about 60 MB for a million of them.
+
+There is not much left to gain when opening a folder: on this PC, a window with nothing in it is
+there less than 10 ms earlier. [How it gets there](docs/internals.md)
 
 ## Limitations
 
@@ -73,6 +84,7 @@ earlier. [How it gets there](docs/internals.md)
 - When another program shows a file in its folder, the folder opens in Ariadne, but the file is not
   selected. A program that starts `explorer.exe` by name still gets the Windows Explorer.
 - Screen readers cannot read the list.
+- On network drives, and on USB sticks without NTFS, every search takes as long as the first one.
 
 ## Building
 

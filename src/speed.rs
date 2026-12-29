@@ -8,16 +8,17 @@
 //! `ARIADNE_FOLDER` names the folder to read. Without it, that is `System32`.
 
 use crate::{
+    event::{Event, Post},
     folder,
     listing::Listing,
-    search::Query,
+    query::Query,
+    search::Search,
     sort::{self, Column, Sort},
-    walk::walk,
 };
 use std::{
     hint::black_box,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering::Relaxed, mpsc::channel},
     time::Instant,
 };
 
@@ -73,23 +74,42 @@ fn speed() {
             });
         }
     }
-    let query = Query::new("many 77 rs");
-    time("filter by three words", RUNS, || {
-        let matches =
-            |&&entry: &&u32| query.matches(listing.name(&listing.entries[entry as usize]));
-        all.iter().filter(matches).count()
-    });
-
-    let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-    let (folders, names) = (AtomicU64::new(0), AtomicU64::new(0));
-    let query = Query::new("notepad");
-    time("search everything in Windows", 5, || {
-        folders.store(0, Relaxed);
-        names.store(0, Relaxed);
-        walk(&windows, &AtomicBool::new(false), &folders, &|_, raw| {
-            names.fetch_add(1, Relaxed);
-            black_box(query.matches(raw.name));
+    for text in ["m", "many 77 rs", "77", "*.rs", "nothing"] {
+        let query = Query::new(text);
+        time(&format!("filter by {text}"), RUNS, || {
+            query.filter(&listing)
         });
-    });
-    println!("  {names:?} names in {folders:?} folders");
+    }
+}
+
+/// Everything a search finds, and how many folders it went through.
+fn find(folder: &Path, text: &str) -> (Listing, u64) {
+    let (post, events) = channel();
+    let search = Search::start(folder.to_path_buf(), text, 0, Post(post));
+    let mut all = Listing::default();
+    for event in events {
+        if let Event::Found { batch, replace, .. } = event {
+            if replace {
+                all = Listing::default();
+            }
+            all.append(batch);
+        }
+    }
+    (all, search.folders.load(Relaxed))
+}
+
+/// `ARIADNE_PROFILE` has to name a folder for the index.
+#[test]
+#[ignore = "measures, and does not test"]
+fn speed_of_search() {
+    assert!(std::env::var_os("ARIADNE_PROFILE").is_some());
+    let folder = std::env::var_os("ARIADNE_FOLDER")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    println!("\nin everything below {}", folder.display());
+    time("the first search", 1, || find(&folder, "notepad"));
+    for text in ["notepad", "*.dll", "dll", "ä"] {
+        time(&format!("{text}, again"), 9, || find(&folder, text));
+        let (all, folders) = find(&folder, text);
+        println!("  {} found in {folders} folders", all.entries.len());
+    }
 }

@@ -25,11 +25,18 @@ impl Default for Settings {
 
 /// `ARIADNE_PROFILE` names a folder to use instead of the real one, to try a build without
 /// disturbing the installed one.
-fn file() -> Option<PathBuf> {
+fn folder(real: &str) -> Option<PathBuf> {
     let profile = std::env::var_os("ARIADNE_PROFILE").map(PathBuf::from);
-    let folder =
-        profile.or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Ariadne")))?;
-    Some(folder.join("settings.txt"))
+    profile.or_else(|| Some(PathBuf::from(std::env::var_os(real)?).join("Ariadne")))
+}
+
+fn file() -> Option<PathBuf> {
+    Some(folder("APPDATA")?.join("settings.txt"))
+}
+
+/// Where to keep what can be found out again.
+pub fn cache() -> Option<PathBuf> {
+    folder("LOCALAPPDATA")
 }
 
 impl Settings {

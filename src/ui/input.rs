@@ -638,7 +638,7 @@ impl App {
         if letter == 32 && text.is_empty() {
             return;
         }
-        let letter = crate::search::lower(letter);
+        let letter = crate::query::lower(letter);
         // The same letter again goes to the next name with it.
         let repeated = text.len() == 1 && text[0] == letter;
         if !repeated {

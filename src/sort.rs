@@ -7,8 +7,16 @@
 //! The entries of a listing are put into this order right after reading, in the background. From
 //! then on their place in the listing says which name comes first, and the keys are gone.
 
-use crate::listing::{Entry, Listing};
-use std::{cmp::Ordering, collections::HashMap, thread};
+use crate::{
+    listing::{Entry, Listing},
+    query::lower,
+};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+    thread,
+};
 use windows::{
     Win32::{Foundation::LPARAM, Globalization::*},
     core::PCWSTR,
@@ -38,7 +46,7 @@ struct Key {
     entry: u32,
 }
 
-/// The sort keys of names, with all their bytes in one place.
+/// The sort keys of some names, with all their bytes in one place.
 #[derive(Default)]
 struct Keys {
     bytes: Vec<u8>,
@@ -48,15 +56,24 @@ struct Keys {
 /// From here on, a second thread is worth starting.
 const PART: usize = 4096;
 
-impl Keys {
-    /// The keys of some entries in order. The first of them has the number `first`.
-    fn sorted(listing: &Listing, entries: &[Entry], first: usize) -> Self {
-        let mut all = Self::default();
+/// Names to sort, in parts of the same size.
+struct Names<'a> {
+    listing: &'a Listing,
+    size: usize,
+}
+
+impl Names<'_> {
+    /// The keys of one part in order.
+    fn part(&self, part: usize) -> Keys {
+        let first = part * self.size;
+        let entries = &self.listing.entries[first..];
+        let entries = &entries[..self.size.min(entries.len())];
+        let mut all = Keys::default();
         all.keys.reserve_exact(entries.len());
         let mut room = Vec::new();
         for (i, entry) in entries.iter().enumerate() {
             let start = all.bytes.len();
-            write_key(listing.name(entry), &mut room, &mut all.bytes);
+            write_key(self.listing.name(entry), &mut room, &mut all.bytes);
             let key = &all.bytes[start..];
             let mut head = [0; 8];
             let known = key.len().min(8);
@@ -68,60 +85,87 @@ impl Keys {
                 entry: (first + i) as u32,
             });
         }
-        let Self { bytes, keys } = &mut all;
-        keys.sort_unstable_by(|a, b| compare(listing, bytes, a, b));
+        let Keys { bytes, keys } = &mut all;
+        keys.sort_unstable_by(|a, b| self.compare(|_| bytes, a, b));
         all
     }
-}
 
-fn compare(listing: &Listing, bytes: &[u8], a: &Key, b: &Key) -> Ordering {
-    let whole = |key: &Key| &bytes[key.start as usize..][..key.length as usize];
-    let name = |key: &Key| listing.name(&listing.entries[key.entry as usize]);
-    a.head
-        .cmp(&b.head)
-        .then_with(|| whole(a).cmp(whole(b)))
-        // Names that differ only in upper and lower case.
-        .then_with(|| name(a).cmp(name(b)))
-        .then(a.entry.cmp(&b.entry))
+    /// `bytes` returns those of a part.
+    fn compare<'b>(&self, bytes: impl Fn(usize) -> &'b [u8], a: &Key, b: &Key) -> Ordering {
+        let whole = |key: &Key| {
+            let bytes = bytes(key.entry as usize / self.size);
+            &bytes[key.start as usize..][..key.length as usize]
+        };
+        let name = |key: &Key| self.listing.name(&self.listing.entries[key.entry as usize]);
+        a.head
+            .cmp(&b.head)
+            .then_with(|| whole(a).cmp(whole(b)))
+            // Names that differ only in upper and lower case.
+            .then_with(|| name(a).cmp(name(b)))
+            .then(a.entry.cmp(&b.entry))
+    }
+
+    /// Where to cut each part, so that everything in front of a cut is less than everything behind
+    /// it. What is between two cuts can be merged without the rest.
+    fn cuts(&self, parts: &[Keys]) -> Vec<Vec<usize>> {
+        let compare = |a: &Key, b: &Key| self.compare(|part| &parts[part].bytes, a, b);
+        // Some of the keys say well enough how all of them are distributed.
+        let some = |part: &'_ Keys| part.keys.len().div_ceil(16);
+        let mut some: Vec<&Key> = parts
+            .iter()
+            .flat_map(|part| part.keys.iter().step_by(some(part)))
+            .collect();
+        some.sort_unstable_by(|a, b| compare(a, b));
+        let place = |part: &Keys, cut: usize| {
+            let first = some.get(cut * some.len() / parts.len());
+            first.map_or(part.keys.len(), |first| {
+                part.keys.partition_point(|key| compare(key, first).is_lt())
+            })
+        };
+        let cut = |cut| parts.iter().map(|part| place(part, cut)).collect();
+        let mut cuts: Vec<Vec<usize>> = (0..=parts.len()).map(cut).collect();
+        // The first of some is not the first of all.
+        cuts[0].fill(0);
+        cuts
+    }
 }
 
 /// Puts the entries of a listing in the order of their names. Returns where each one was before.
 pub fn by_name(listing: &mut Listing) -> Vec<u32> {
+    let count = listing.entries.len();
     let threads = thread::available_parallelism().map_or(4, |n| n.get());
-    let size = listing.entries.len().div_ceil(threads).max(PART);
-    let all = if listing.entries.len() <= size {
-        Keys::sorted(listing, &listing.entries, 0)
+    let size = count.div_ceil(threads).max(PART);
+    let names = &Names { listing, size };
+    let before: Vec<u32> = if count <= size {
+        names.part(0).keys.iter().map(|key| key.entry).collect()
     } else {
-        let listing = &*listing;
-        let parts: Vec<Keys> = thread::scope(|scope| {
-            let parts = listing.entries.chunks(size).enumerate();
-            let started: Vec<_> = parts
-                .map(|(i, part)| scope.spawn(move || Keys::sorted(listing, part, i * size)))
+        let parts = &in_parallel(count.div_ceil(size), |part| names.part(part));
+        let cuts = names.cuts(parts);
+        in_parallel(parts.len(), |piece| {
+            let between = cuts[piece].iter().zip(&cuts[piece + 1]);
+            let mut keys: Vec<&Key> = parts
+                .iter()
+                .zip(between)
+                .flat_map(|(part, (&from, &to))| &part.keys[from..to])
                 .collect();
-            let done = started.into_iter().map(|part| part.join().unwrap());
-            done.collect()
-        });
-        let mut all = Keys {
-            bytes: Vec::with_capacity(parts.iter().map(|part| part.bytes.len()).sum()),
-            keys: Vec::with_capacity(listing.entries.len()),
-        };
-        for part in parts {
-            let shift = all.bytes.len() as u32;
-            all.bytes.extend(part.bytes);
-            all.keys.extend(part.keys.into_iter().map(|key| Key {
-                start: key.start + shift,
-                ..key
-            }));
-        }
-        let Keys { bytes, keys } = &mut all;
-        // This kind of sorting notices the parts that are in order already, and only merges them.
-        keys.sort_by(|a, b| compare(listing, bytes, a, b));
-        all
+            // This kind of sorting notices what is in order already, and only merges it.
+            keys.sort_by(|a, b| names.compare(|part| &parts[part].bytes, a, b));
+            keys.iter().map(|key| key.entry).collect::<Vec<u32>>()
+        })
+        .concat()
     };
-    let before: Vec<u32> = all.keys.iter().map(|key| key.entry).collect();
-    let entry = |&entry: &u32| listing.entries[entry as usize];
-    listing.entries = before.iter().map(entry).collect();
+    listing.arrange(before.iter().copied());
     before
+}
+
+fn in_parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let work = &work;
+    thread::scope(|scope| {
+        let started: Vec<_> = (1..count).map(|i| scope.spawn(move || work(i))).collect();
+        let first = work(0);
+        let rest = started.into_iter().map(|thread| thread.join().unwrap());
+        std::iter::once(first).chain(rest).collect()
+    })
 }
 
 fn write_key(name: &[u16], room: &mut Vec<u16>, out: &mut Vec<u8>) {
@@ -146,62 +190,167 @@ fn write_key(name: &[u16], room: &mut Vec<u16>, out: &mut Vec<u8>) {
 /// Folders are always in front.
 pub fn sort(listing: &Listing, order: &mut [u32], sort: Sort) {
     let entry = |index: u32| &listing.entries[index as usize];
+    let files: Vec<u32> = {
+        let files = order.iter().copied().filter(|&i| !entry(i).is_folder());
+        files.collect()
+    };
+    let mut folders = 0;
+    for i in 0..order.len() {
+        if entry(order[i]).is_folder() {
+            order[folders] = order[i];
+            folders += 1;
+        }
+    }
+    order[folders..].copy_from_slice(&files);
     let kinds = if sort.by == Column::Kind {
         kinds(listing)
     } else {
         Vec::new()
     };
-    // Sorting is stable, so names decide wherever the column does not. In the order of the names
-    // this only goes through the list once and puts the folders in front.
-    order.sort_by(|&a, &b| {
-        let (x, y) = (entry(a), entry(b));
-        let by_column = match sort.by {
-            Column::Name => a.cmp(&b),
-            Column::Modified => x.modified.cmp(&y.modified),
-            Column::Size => x.size.cmp(&y.size),
-            Column::Kind => kinds[a as usize].cmp(&kinds[b as usize]),
+    let (folders, files) = order.split_at_mut(folders);
+    for part in [folders, files] {
+        let value = |index: u32| match sort.by {
+            Column::Name => index as u64,
+            // Negative times do not exist, but nothing goes wrong with them either.
+            Column::Modified => entry(index).modified as u64 ^ 1 << 63,
+            Column::Size => entry(index).size,
+            Column::Kind => kinds[index as usize],
         };
-        let folders = y.is_folder().cmp(&x.is_folder());
-        folders.then(if sort.descending {
-            by_column.reverse()
+        match sort.by {
+            Column::Name if sort.descending => part.reverse(),
+            Column::Name => {}
+            _ => by_value(part, sort.descending, value),
+        }
+    }
+}
+
+/// How many bits of a value one pass looks at.
+const DIGIT: u32 = 11;
+
+/// Sorts by a number. Where it is the same, the order stays as it is.
+///
+/// No two values are ever compared: each pass deals everything out by one digit, from the last to
+/// the first. Only as many digits are looked at as there are differences.
+fn by_value(order: &mut [u32], descending: bool, value: impl Fn(u32) -> u64) {
+    let (mut least, mut most, mut highest) = (u64::MAX, 0, 0);
+    for &index in &*order {
+        let value = value(index);
+        (least, most) = (least.min(value), most.max(value));
+        highest = highest.max(index);
+    }
+    let bits = u64::BITS - most.saturating_sub(least).leading_zeros();
+    if bits == 0 {
+        return;
+    }
+    let value = |index| {
+        if descending {
+            most - value(index)
         } else {
-            by_column
-        })
-    });
+            value(index) - least
+        }
+    };
+    if order.len() < 500 {
+        return order.sort_by_key(|&index| value(index));
+    }
+    // An index and as many digits as there is room for share one number. New memory is what takes
+    // most of the time here, so there should be little of it.
+    let place = u32::BITS - highest.leading_zeros();
+    let digits = (u64::BITS - place) / DIGIT;
+    let mut from = vec![0; order.len()];
+    let mut to = vec![0; order.len()];
+    for done in (0..bits).step_by((digits * DIGIT) as usize) {
+        for (both, &index) in from.iter_mut().zip(&*order) {
+            *both = value(index) >> done << place | index as u64;
+        }
+        let end = place + (bits - done).min(digits * DIGIT);
+        for shift in (place..end).step_by(DIGIT as usize) {
+            deal(&from, &mut to, shift);
+            std::mem::swap(&mut from, &mut to);
+        }
+        for (index, both) in order.iter_mut().zip(&from) {
+            *index = (both & ((1 << place) - 1)) as u32;
+        }
+    }
+}
+
+fn deal(from: &[u64], to: &mut [u64], shift: u32) {
+    let digit = |both: u64| (both >> shift) as usize & ((1 << DIGIT) - 1);
+    let mut starts = [0u32; 1 << DIGIT];
+    from.iter().for_each(|&both| starts[digit(both)] += 1);
+    let mut sum = 0;
+    for start in &mut starts {
+        sum += std::mem::replace(start, sum);
+    }
+    for &both in from {
+        let start = &mut starts[digit(both)];
+        to[*start as usize] = both;
+        *start += 1;
+    }
 }
 
 /// A number for each entry that is higher the later its folder and its extension come. There are
 /// few of either, so comparing them once is a lot less work than doing it for every pair of files.
 fn kinds(listing: &Listing) -> Vec<u64> {
-    let mut known: HashMap<Vec<u16>, usize> = HashMap::new();
-    let mut extension = Vec::new();
+    // Most extensions are so short that their letters fit into one number.
+    let mut short: HashMap<u64, usize, BuildHasherDefault<Quick>> = HashMap::default();
+    let mut long: HashMap<Vec<u16>, usize> = HashMap::new();
+    let mut extensions: Vec<Vec<u16>> = Vec::new();
+    let mut last = (u64::MAX, 0);
     let mut number = |entry| {
-        extension.clear();
-        let letters = listing.extension(entry).iter();
-        extension.extend(letters.map(|&letter| crate::search::lower(letter)));
-        let next = known.len();
-        let number = known.get(&extension).copied();
-        number.unwrap_or_else(|| *known.entry(extension.clone()).or_insert(next))
+        let extension = listing.extension(entry);
+        let letters = extension.iter().map(|&letter| lower(letter));
+        let mut new = || {
+            extensions.push(letters.clone().collect());
+            extensions.len() - 1
+        };
+        if extension.len() > 4 {
+            let number = long.get(&letters.clone().collect::<Vec<u16>>()).copied();
+            return number
+                .unwrap_or_else(|| *long.entry(letters.clone().collect()).or_insert_with(new));
+        }
+        let all = letters
+            .clone()
+            .fold(0, |all, letter| all << 16 | letter as u64);
+        // Often, the one before has the same.
+        if last.0 != all {
+            last = (all, *short.entry(all).or_insert_with(&mut new));
+        }
+        last.1
     };
     let numbers: Vec<usize> = listing.entries.iter().map(&mut number).collect();
-    let mut extensions = vec![Vec::new(); known.len()];
-    known
-        .into_iter()
-        .for_each(|(extension, i)| extensions[i] = extension);
-    let (extensions, folders) = (ranks(&extensions), ranks(listing.folders()));
+    let all = listing.folders();
+    let folders = ranks(all.len(), |i| all.get(i));
+    let extensions = ranks(extensions.len(), |i| &extensions[i]);
     let both = |(entry, extension): (&Entry, usize)| {
         (folders[entry.folder()] as u64) << 32 | extensions[extension] as u64
     };
     listing.entries.iter().zip(numbers).map(both).collect()
 }
 
+/// For numbers that nobody chooses in order to do harm.
+#[derive(Default)]
+struct Quick(u64);
+
+impl Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {}
+
+    fn write_u64(&mut self, number: u64) {
+        let mixed = number.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ mixed >> 32;
+    }
+}
+
 /// How many different things come before each of these.
-fn ranks<T: Ord>(things: &[T]) -> Vec<u32> {
-    let mut order: Vec<usize> = (0..things.len()).collect();
-    order.sort_unstable_by_key(|&i| &things[i]);
-    let mut ranks = vec![0; things.len()];
+fn ranks<T: Ord>(count: usize, thing: impl Fn(usize) -> T) -> Vec<u32> {
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_unstable_by_key(|&i| thing(i));
+    let mut ranks = vec![0; count];
     for pair in order.windows(2) {
-        ranks[pair[1]] = ranks[pair[0]] + (things[pair[0]] != things[pair[1]]) as u32;
+        ranks[pair[1]] = ranks[pair[0]] + (thing(pair[0]) != thing(pair[1])) as u32;
     }
     ranks
 }
@@ -292,7 +441,7 @@ mod tests {
         for i in 0..3 * PART as u32 {
             listing.push_folder(Path::new(&format!("name {}", i * 7919 % 12_289)));
         }
-        let old = listing.entries.clone();
+        let old = listing.clone();
         let before = by_name(&mut listing);
         let number = |entry| String::from_utf16_lossy(&listing.name(entry)[5..]);
         let numbers = listing
@@ -301,7 +450,52 @@ mod tests {
             .map(|entry| number(entry).parse::<u32>());
         assert!(numbers.map(Result::unwrap).is_sorted());
         for (now, &before) in listing.entries.iter().zip(&before) {
-            assert_eq!(listing.name(now), listing.name(&old[before as usize]));
+            assert_eq!(listing.name(now), old.name(&old.entries[before as usize]));
+        }
+    }
+
+    #[test]
+    fn dealing_out_digits_gives_the_same_order_as_comparing() {
+        let mut state = 3u64;
+        for count in [0, 1, 2, 499, 500, 5000] {
+            for bits in [0, 1, 11, 12, 40, 63] {
+                let mut next = || {
+                    state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                    state >> 1 >> (63 - bits)
+                };
+                let values: Vec<u64> = (0..count).map(|_| next()).collect();
+                for descending in [false, true] {
+                    let mut expected: Vec<u32> = (0..count).collect();
+                    let mut order = expected.clone();
+                    expected.sort_by(|&a, &b| {
+                        let by = values[a as usize].cmp(&values[b as usize]);
+                        if descending { by.reverse() } else { by }
+                    });
+                    by_value(&mut order, descending, |i| values[i as usize]);
+                    assert_eq!(order, expected, "{count} values of {bits} bits");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folders_are_in_front_whatever_the_order() {
+        let mut listing = Listing::new(PathBuf::new());
+        for i in 0..50 {
+            listing.push_file(&format!("file {i}.{}", ["a", "longer", "B"][i % 3]));
+            listing.push_folder(Path::new(&format!("folder {i}")));
+        }
+        by_name(&mut listing);
+        for by in [Column::Name, Column::Modified, Column::Kind, Column::Size] {
+            for descending in [false, true] {
+                let mut order: Vec<u32> = (0..100).collect();
+                sort(&listing, &mut order, Sort { by, descending });
+                let folder = |&i: &u32| listing.entries[i as usize].is_folder();
+                assert!(order[..50].iter().all(folder) && !order[50..].iter().any(folder));
+                let mut all = order.clone();
+                all.sort();
+                assert!(all.into_iter().eq(0..100));
+            }
         }
     }
 }

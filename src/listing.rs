@@ -5,7 +5,7 @@
 //! a hundred thousand files costs a hundred thousand small records and not as many strings.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -60,10 +60,28 @@ pub struct Raw<'a> {
     pub attributes: u32,
     pub size: u64,
     pub modified: i64,
+    /// The number of the file on its drive. Only there if it was asked for.
+    pub id: u64,
     tag: u32,
 }
 
-impl Raw<'_> {
+impl<'a> Raw<'a> {
+    pub fn new(name: &'a [u16], attributes: u32, size: u64, modified: i64) -> Self {
+        Self {
+            name,
+            attributes,
+            size,
+            modified,
+            id: 0,
+            tag: 0,
+        }
+    }
+
+    /// The folder itself, or the one it is in.
+    pub fn is_dots(&self) -> bool {
+        matches!(self.name, [46] | [46, 46])
+    }
+
     pub fn is_folder(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
     }
@@ -122,10 +140,9 @@ pub fn buffer() -> Buffer {
     vec![0; 64 * 1024 / 8]
 }
 
-/// Calls `each` for everything in a folder, in the order of the file system.
-pub fn read(path: &Path, buffer: &mut Buffer, mut each: impl FnMut(&Raw)) -> io::Result<()> {
-    let handle = unsafe {
-        Owned::new(CreateFileW(
+pub fn open(path: &Path) -> io::Result<Owned<HANDLE>> {
+    unsafe {
+        Ok(Owned::new(CreateFileW(
             &verbatim(path),
             FILE_LIST_DIRECTORY.0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -133,13 +150,30 @@ pub fn read(path: &Path, buffer: &mut Buffer, mut each: impl FnMut(&Raw)) -> io:
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS,
             None,
-        )?)
+        )?))
+    }
+}
+
+/// Calls `each` for everything in a folder, in the order of the file system. That includes "." and
+/// "..". Not every drive has `ids`.
+pub fn read(
+    folder: &Owned<HANDLE>,
+    ids: bool,
+    buffer: &mut Buffer,
+    mut each: impl FnMut(&Raw),
+) -> io::Result<()> {
+    // Both kinds of records begin with the same fields.
+    let (class, name_at) = if ids {
+        let name_at = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+        (FileIdBothDirectoryInfo, name_at)
+    } else {
+        let name_at = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+        (FileFullDirectoryInfo, name_at)
     };
     loop {
         let bytes = size_of_val(buffer.as_slice()) as u32;
         let start = buffer.as_mut_ptr().cast();
-        let more =
-            unsafe { GetFileInformationByHandleEx(*handle, FileFullDirectoryInfo, start, bytes) };
+        let more = unsafe { GetFileInformationByHandleEx(**folder, class, start, bytes) };
         match more {
             Ok(()) => {}
             Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(()),
@@ -152,20 +186,22 @@ pub fn read(path: &Path, buffer: &mut Buffer, mut each: impl FnMut(&Raw)) -> io:
             // The records are aligned to 8 bytes and lie within the buffer.
             let info = unsafe { &*at.cast::<FILE_FULL_DIR_INFO>() };
             let name = unsafe {
-                std::slice::from_raw_parts(
-                    (&raw const info.FileName).cast::<u16>(),
-                    info.FileNameLength as usize / 2,
-                )
+                let length = info.FileNameLength as usize / 2;
+                std::slice::from_raw_parts(at.add(name_at).cast::<u16>(), length)
             };
-            if !matches!(name, [46] | [46, 46]) {
-                each(&Raw {
-                    name,
-                    attributes: info.FileAttributes,
-                    size: info.EndOfFile as u64,
-                    modified: info.LastWriteTime,
-                    tag: info.EaSize,
-                });
-            }
+            let id = if ids {
+                unsafe { (*at.cast::<FILE_ID_BOTH_DIR_INFO>()).FileId as u64 }
+            } else {
+                0
+            };
+            each(&Raw {
+                name,
+                attributes: info.FileAttributes,
+                size: info.EndOfFile as u64,
+                modified: info.LastWriteTime,
+                id,
+                tag: info.EaSize,
+            });
             if info.NextEntryOffset == 0 {
                 break;
             }
@@ -174,24 +210,59 @@ pub fn read(path: &Path, buffer: &mut Buffer, mut each: impl FnMut(&Raw)) -> io:
     }
 }
 
+/// Many paths in one piece of memory. A search can find something in tens of thousands of folders.
+#[derive(Clone, Default)]
+pub struct Paths {
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl Paths {
+    fn push(&mut self, path: &Path) {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        self.bytes.extend_from_slice(bytes);
+        self.ends.push(self.bytes.len() as u32);
+    }
+
+    fn append(&mut self, other: Self) {
+        let before = self.bytes.len() as u32;
+        self.bytes.extend(other.bytes);
+        self.ends.extend(other.ends.iter().map(|end| end + before));
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn get(&self, index: usize) -> &Path {
+        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
+        let bytes = &self.bytes[start as usize..self.ends[index] as usize];
+        // These are exactly the bytes of a path that was added.
+        Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(bytes) })
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Listing {
-    folders: Vec<PathBuf>,
+    folders: Paths,
     names: Vec<u16>,
     pub entries: Vec<Entry>,
 }
 
 impl Listing {
     pub fn new(folder: PathBuf) -> Self {
-        Self {
-            folders: vec![folder],
-            ..Self::default()
-        }
+        let mut listing = Self::default();
+        listing.folders.push(&folder);
+        listing
     }
 
     pub fn read(folder: &Path) -> io::Result<Self> {
         let mut listing = Self::new(folder.to_path_buf());
-        read(folder, &mut buffer(), |raw| listing.push(raw))?;
+        read(&open(folder)?, false, &mut buffer(), |raw| {
+            if !raw.is_dots() {
+                listing.push(raw)
+            }
+        })?;
         // Room for twice as many was made on the way.
         listing.names.shrink_to_fit();
         Ok(listing)
@@ -199,8 +270,9 @@ impl Listing {
 
     /// Everything pushed from here on is in this folder.
     pub fn enter(&mut self, folder: &Path) {
-        if self.folders.last().is_none_or(|last| last != folder) {
-            self.folders.push(folder.to_path_buf());
+        let last = self.folders.len().checked_sub(1);
+        if last.is_none_or(|last| self.folders.get(last).as_os_str() != folder.as_os_str()) {
+            self.folders.push(folder);
         }
     }
 
@@ -236,19 +308,13 @@ impl Listing {
     #[cfg(test)]
     fn push_test(&mut self, name: &str, attributes: u32) {
         let name: Vec<u16> = name.encode_utf16().collect();
-        self.push(&Raw {
-            name: &name,
-            attributes,
-            size: 0,
-            modified: 0,
-            tag: 0,
-        });
+        self.push(&Raw::new(&name, attributes, 0, 0));
     }
 
     /// Adds the entries of another listing behind the ones already here.
     pub fn append(&mut self, other: Listing) {
         let (folders, names) = (self.folders.len() as u32, self.names.len() as u32);
-        self.folders.extend(other.folders);
+        self.folders.append(other.folders);
         self.names.extend(other.names);
         self.entries
             .extend(other.entries.into_iter().map(|entry| Entry {
@@ -256,6 +322,46 @@ impl Listing {
                 folder: entry.folder + folders,
                 ..entry
             }));
+    }
+
+    /// All names, one after the other.
+    pub fn text(&self) -> &[u16] {
+        &self.names
+    }
+
+    /// Where a name begins in the text.
+    pub fn start(&self, entry: &Entry) -> usize {
+        entry.name as usize
+    }
+
+    /// Puts the entries in another order, and their names as well. That way, going through the
+    /// list means going through memory from the front to the back.
+    pub fn arrange(&mut self, order: impl ExactSizeIterator<Item = u32>) {
+        let mut names = Vec::with_capacity(self.names.len());
+        let mut entries = Vec::with_capacity(order.len());
+        for index in order {
+            let entry = self.entries[index as usize];
+            let name = names.len() as u32;
+            names.extend_from_slice(self.name(&entry));
+            entries.push(Entry { name, ..entry });
+        }
+        (self.names, self.entries) = (names, entries);
+    }
+
+    /// Which entry the letter at `place` of the text belongs to. That is not one before `first`.
+    pub fn entry_at(&self, place: usize, first: u32) -> u32 {
+        let entries = &self.entries[first as usize..];
+        // Most of the time it is not far away.
+        let mut far = 1;
+        while entries
+            .get(far)
+            .is_some_and(|entry| self.start(entry) <= place)
+        {
+            far *= 2;
+        }
+        let near = &entries[far / 2..far.min(entries.len())];
+        let before = near.partition_point(|entry| self.start(entry) <= place);
+        first + (far / 2 + before) as u32 - 1
     }
 
     pub fn name(&self, entry: &Entry) -> &[u16] {
@@ -280,12 +386,12 @@ impl Listing {
     }
 
     /// Everything that `Entry::folder` counts.
-    pub fn folders(&self) -> &[PathBuf] {
+    pub fn folders(&self) -> &Paths {
         &self.folders
     }
 
     pub fn folder(&self, entry: &Entry) -> &Path {
-        &self.folders[entry.folder as usize]
+        self.folders.get(entry.folder as usize)
     }
 
     pub fn path(&self, index: usize) -> PathBuf {
