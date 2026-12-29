@@ -23,6 +23,8 @@ pub struct View {
     anchor: usize,
     /// How far the list is scrolled down, in pixels.
     pub top: i32,
+    /// How many entries are next to each other. 0 means the same as 1.
+    pub across: usize,
 }
 
 impl View {
@@ -168,7 +170,8 @@ impl View {
     // ---------- Scrolling ----------
 
     fn last_top(&self, row: i32, height: i32) -> i32 {
-        (self.len() as i32 * row - height).max(0)
+        let lines = self.len().div_ceil(self.across.max(1));
+        (lines as i32 * row - height).max(0)
     }
 
     pub fn scroll(&mut self, by: i32, row: i32, height: i32) {
@@ -177,7 +180,7 @@ impl View {
 
     /// Scrolls just far enough to see this position.
     pub fn reveal(&mut self, position: usize, row: i32, height: i32) {
-        let top = position as i32 * row;
+        let top = (position / self.across.max(1)) as i32 * row;
         self.top = self.top.min(top).max(top + row - height);
         self.scroll(0, row, height);
     }
@@ -296,6 +299,18 @@ mod tests {
         view.show(vec![0], 100);
         view.scroll(0, 10, 200);
         assert_eq!((view.top, view.handle(10, 200, 180, 20)), (0, None));
+    }
+
+    #[test]
+    fn entries_next_to_each_other_share_a_line() {
+        let mut view = view(7);
+        view.across = 3;
+        view.scroll(1000, 10, 20);
+        assert_eq!(view.top, 10);
+        view.reveal(2, 10, 20);
+        assert_eq!(view.top, 0);
+        view.reveal(6, 10, 20);
+        assert_eq!(view.top, 10);
     }
 
     #[test]

@@ -3,9 +3,10 @@
 
 use super::{input::is_held, with};
 use crate::{
-    clipboard, drag,
+    clipboard, drag, format,
     loc::{self, Key, Language, t, tf},
     ops::Job,
+    places,
     shell::{self, Chosen, Entry, Target},
     takeover::Takeover,
 };
@@ -23,16 +24,22 @@ pub enum Later {
     FileMenu(POINT),
     /// The menu for the folder itself.
     FolderMenu(POINT),
-    /// The menu for a folder that is not in the list.
+    /// The menu for a drive, or for a folder that is not in the list.
     PlaceMenu(PathBuf, POINT),
     AppMenu(POINT),
+    /// The menu for the recycle bin as a place.
     BinMenu(POINT),
+    /// The menu for what is in it.
+    DeletedMenu(POINT),
+    EmptyBin,
+    /// Asks before these files in the recycle bin are gone for good. The second list says where
+    /// they were.
+    Purge(Vec<PathBuf>, Vec<PathBuf>),
     Drag(Vec<PathBuf>),
     Properties(Vec<PathBuf>),
     ShellPaste(PathBuf),
     /// Something from the path field that is not a path.
     Run(String, PathBuf),
-    OpenBin,
     NewWindow(PathBuf),
     Minimise,
     /// Gives the focused file a name.
@@ -55,10 +62,22 @@ pub fn run(later: Later) {
         Later::BinMenu(at) => {
             let entries = [Entry::new(t(Key::Open)), Entry::new(t(Key::EmptyBin))];
             match shell::own_menu(window, at, &entries) {
-                Some(0) => shell::open_recycle_bin(),
-                Some(_) => shell::empty_recycle_bin(window),
+                Some(0) => drop(with(|app| app.go(places::RECYCLE_BIN.into()))),
+                Some(_) => empty_bin(window),
                 None => {}
             }
+            Ok(())
+        }
+        Later::DeletedMenu(at) => {
+            deleted_menu(window, at);
+            Ok(())
+        }
+        Later::EmptyBin => {
+            empty_bin(window);
+            Ok(())
+        }
+        Later::Purge(places, names) => {
+            purge(window, places, &names);
             Ok(())
         }
         Later::Drag(paths) => {
@@ -68,10 +87,6 @@ pub fn run(later: Later) {
         Later::Properties(paths) => shell::invoke(window, Target::Files(paths), "properties"),
         Later::ShellPaste(path) => shell::invoke(window, Target::Inside(path), "paste"),
         Later::Run(what, folder) => shell::run(&HSTRING::from(what), None, Some(&folder)),
-        Later::OpenBin => {
-            shell::open_recycle_bin();
-            Ok(())
-        }
         Later::NewWindow(path) => match std::env::current_exe() {
             Ok(exe) => {
                 let path = format!("\"{}\"", path.display());
@@ -142,6 +157,55 @@ fn file_menu(window: HWND, at: POINT) -> windows::core::Result<()> {
         Chosen::Done | Chosen::Nothing => {}
     });
     Ok(())
+}
+
+fn empty_bin(window: HWND) {
+    shell::empty_recycle_bin(window);
+    with(|app| app.refresh());
+}
+
+fn deleted_menu(window: HWND, at: POINT) {
+    let Some((selected, any, undo)) = with(|app| {
+        let view = &app.tab().view;
+        (view.count() > 0, view.len() > 0, !app.undo.is_empty())
+    }) else {
+        return;
+    };
+    let entry = |key, enabled, apart| Entry {
+        enabled,
+        apart,
+        ..Entry::new(t(key))
+    };
+    let entries = [
+        entry(Key::Restore, selected, false),
+        entry(Key::DeleteForever, selected, false),
+        entry(Key::EmptyBin, any, true),
+        entry(Key::Undo, undo, false),
+    ];
+    let chosen = shell::own_menu(window, at, &entries);
+    with(|app| match chosen {
+        Some(0) => app.restore(),
+        Some(1) => app.delete(true),
+        Some(2) => app.later.push(Later::EmptyBin),
+        Some(_) => app.undo(),
+        None => {}
+    });
+}
+
+fn purge(window: HWND, places: Vec<PathBuf>, names: &[PathBuf]) {
+    let text = match names {
+        [only] => {
+            let name = only.file_name().unwrap_or_default().to_string_lossy();
+            tf(Key::DeleteOne, &[&name])
+        }
+        _ => tf(Key::DeleteMany, &[&format::count(names.len())]),
+    };
+    let title = HSTRING::from(t(Key::DeleteForever));
+    let style = MB_OKCANCEL | MB_ICONWARNING;
+    let answer = unsafe { MessageBoxW(Some(window), &HSTRING::from(text), &title, style) };
+    if answer == IDOK {
+        with(|app| app.start(Job::Purge(places)));
+    }
 }
 
 fn folder_menu(window: HWND, at: POINT) -> windows::core::Result<()> {

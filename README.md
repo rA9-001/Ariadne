@@ -3,7 +3,7 @@
 > *Ariadne* (Ἀριάδνη) — the princess of Crete who gave Theseus a thread before he went into the
 > labyrinth. He found his way back along it, and so could everybody after him.
 
-A file explorer for Windows that opens instantly. One 700 KB executable, no installer, no
+A file explorer for Windows that opens instantly. One 740 KB executable, no installer, no
 runtime, and nothing in it that you do not need every day.
 
 <img src="docs/ariadne.png" alt="The Ariadne window: tabs on top, the path underlined by a red thread, places and drives on the left, and a list of files" width="780">
@@ -23,7 +23,8 @@ anyway*, or build it yourself.
 
 ## Use
 
-The red thread shows the way you came: click any part of the path to go back there.
+Ariadne begins with your drives and how full they are, and a new tab does as well. The red thread
+shows the way you came: click any part of the path to go back there.
 
 | | |
 | --- | --- |
@@ -43,6 +44,9 @@ The red thread shows the way you came: click any part of the path to go back the
 A search takes several words in any order, and `*` and `?`: `invoice 2026 *.pdf`. The first one in
 a place reads every folder below it. From then on Windows can say which folders have changed, and
 only those are read again.
+
+The recycle bin opens in Ariadne, too, with what was deleted last on top. `Del` in there deletes for
+good, after a question. Whatever you restore goes back to where it was, even if that folder is gone.
 
 A right click opens the menu of Windows, with the entries of all your programs. Ariadne is in
 English or German, dark or light, like your Windows.
@@ -78,8 +82,9 @@ there less than 10 ms earlier. [How it gets there](docs/internals.md)
 ## Limitations
 
 - There is one view, the list. It has no thumbnails.
-- The recycle bin, the control panel, phones and other places that are not on a disk open in the
-  Windows Explorer.
+- The control panel, phones and other places that are not on a disk open in the Windows Explorer.
+  So does the recycle bin on the desktop, because that belongs to Windows.
+- Files in the recycle bin can be restored and deleted, but not dragged out of it.
 - Windows' own open and save dialogs are not replaced.
 - When another program shows a file in its folder, the folder opens in Ariadne, but the file is not
   selected. A program that starts `explorer.exe` by name still gets the Windows Explorer.

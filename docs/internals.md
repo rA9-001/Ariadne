@@ -149,6 +149,26 @@ happens, and `Ctrl+Z` goes back through them.
 If the window is closed while files are still being copied, it disappears, and the process ends
 when they are done.
 
+## Drives
+
+The start view asks every drive on a thread of its own. One that sleeps, or a network drive that is
+not reachable, takes seconds to answer. After 100 ms the others are shown without it, and it gets
+its numbers when it has them. They are asked for again when the window comes to the front.
+
+Opening the start view takes as long as opening a folder: 67 ms until the window is complete, with
+6.4 MB of memory.
+
+## The recycle bin
+
+Every drive has a folder `$Recycle.Bin` with one folder in it for each user. A deleted file is
+called something like `$RA1B2C3.txt` there, and `$IA1B2C3.txt` next to it notes its old path, its
+size and when it was deleted. Ariadne reads these directly. A note never changes, so each one is
+read only once: with 10,000 files the first time takes 158 ms, and looking again after a change
+23 ms.
+
+Restoring and deleting is done by `IFileOperation` like everything else. The note goes with the
+file, also when `Ctrl+Z` brings it back. Emptying is left to Windows, which asks first.
+
 ## Taking over from the Windows Explorer
 
 All of this is under `HKEY_CURRENT_USER\Software\Classes`:
@@ -162,8 +182,8 @@ A default verb that was there before is written down and comes back when Ariadne
 the executable was moved, start it once from its new place, and it corrects the keys.
 
 For setting up a PC with a script, `ariadne.exe --set-default` and `ariadne.exe --remove` do the
-same as the menu. `ariadne.exe <folder>` opens a folder, and `ariadne.exe /select,<file>` selects a
-file in its folder.
+same as the menu. `ariadne.exe <folder>` opens a folder, `ariadne.exe shell:RecycleBinFolder` the
+recycle bin, and `ariadne.exe /select,<file>` selects a file in its folder.
 
 Settings are in `%AppData%\Ariadne\settings.txt`. To remove Ariadne, turn the takeover off, then
 delete the executable, this folder and `%LocalAppData%\Ariadne`.

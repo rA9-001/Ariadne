@@ -3,11 +3,11 @@
 use super::{App, edit::Kind, layout::Hit, modal::Later, view::How, with};
 use crate::{
     gfx::{Font, Rect},
-    places,
+    places::{self, Place},
     sort::Column,
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -104,6 +104,8 @@ impl App {
                 let hit = *hit;
                 self.set_hot(self.hit(x, y).filter(|&other| other == hit));
             }
+            // Drives stay where they are, and what was deleted is restored first.
+            Press::Items { .. } if !self.tabs[self.active].has_files() => {}
             Press::Items { at, .. } => {
                 let (dx, dy) = (x - at.0, y - at.1);
                 if dx.abs().max(dy.abs()) > self.px(4) {
@@ -243,7 +245,7 @@ impl App {
             }
             Hit::Item(position) => {
                 let selected = self.tab().view.is_selected(position);
-                let on_name = self.is_on_name(position, x);
+                let on_name = self.tab().shows_drives() || self.is_on_name(position, x);
                 let view = &mut self.tab_mut().view;
                 let plain = how == How::Alone;
                 if !(plain && selected) {
@@ -269,10 +271,14 @@ impl App {
                 }
                 let before = view.marks();
                 self.redraw_list();
-                Press::Band {
-                    from: in_list,
-                    to: in_list,
-                    before,
+                if self.tab().shows_drives() {
+                    Press::Button(hit)
+                } else {
+                    Press::Band {
+                        from: in_list,
+                        to: in_list,
+                        before,
+                    }
                 }
             }
             Hit::Scroll => match self.handle() {
@@ -332,7 +338,8 @@ impl App {
             Hit::Search => self.edit_search(),
             Hit::ClearSearch => self.clear_search(),
             Hit::Column(column) => self.sort_by(column),
-            Hit::RecycleBin => self.later.push(Later::OpenBin),
+            Hit::Restore => self.restore(),
+            Hit::EmptyBin if self.tab().view.len() > 0 => self.later.push(Later::EmptyBin),
             Hit::Menu => {
                 let area = self.area(hit);
                 self.later
@@ -349,6 +356,8 @@ impl App {
     /// The folder behind something that is not in the list.
     fn place(&self, hit: Hit) -> Option<PathBuf> {
         Some(match hit {
+            Hit::Computer => places::COMPUTER.into(),
+            Hit::RecycleBin => places::RECYCLE_BIN.into(),
             Hit::Known(i) => self.known.get(i)?.path.clone(),
             Hit::Drive(i) => self.drives.get(i)?.root.clone(),
             Hit::Crumb(i) => self.layout.crumbs.get(i)?.path.clone(),
@@ -370,7 +379,7 @@ impl App {
             Some(Hit::Item(position)) => {
                 let tab = self.tab();
                 let index = tab.view.entry(position);
-                if tab.listing.entries[index].is_folder() {
+                if tab.listing.entries[index].is_folder() && !tab.shows_bin() {
                     self.open_tab(tab.listing.path(index), false);
                 }
             }
@@ -400,17 +409,30 @@ impl App {
         let at = self.on_screen(x, y);
         let hit = self.hit(x, y);
         match hit {
-            Some(Hit::Item(_)) => self.later.push(Later::FileMenu(at)),
-            Some(Hit::Space) if self.tab().search.is_none() => {
-                self.later.push(Later::FolderMenu(at));
-            }
+            Some(Hit::Item(_)) => self.list_menu(true, at),
+            Some(Hit::Space) => self.list_menu(false, at),
             Some(Hit::RecycleBin) => self.later.push(Later::BinMenu(at)),
             _ => {
-                if let Some(path) = hit.and_then(|hit| self.place(hit)) {
+                let path = hit.and_then(|hit| self.place(hit));
+                if let Some(path) = path.filter(|path| Place::of(path) == Place::Folder) {
                     self.later.push(Later::PlaceMenu(path, at));
                 }
             }
         }
+    }
+
+    /// The menu for what is selected, or for the place itself.
+    fn list_menu(&mut self, selected: bool, at: POINT) {
+        let tab = self.tab();
+        let menu = match (tab.place(), selected) {
+            _ if tab.search.is_some() => selected.then_some(Later::FileMenu(at)),
+            (Place::Folder, true) => Some(Later::FileMenu(at)),
+            (Place::Folder, false) => Some(Later::FolderMenu(at)),
+            (Place::Computer, true) => self.focused_path().map(|path| Later::PlaceMenu(path, at)),
+            (Place::Computer, false) => None,
+            (Place::RecycleBin, _) => Some(Later::DeletedMenu(at)),
+        };
+        self.later.extend(menu);
     }
 
     pub fn menu_by_key(&mut self) {
@@ -424,14 +446,9 @@ impl App {
             Some(focus) => {
                 self.reveal(focus);
                 let line = self.line(focus);
-                let at = self.on_screen(line.l + self.px(40), line.b);
-                self.later.push(Later::FileMenu(at));
+                self.list_menu(true, self.on_screen(line.l + self.px(40), line.b));
             }
-            None if self.tab().search.is_none() => {
-                self.later
-                    .push(Later::FolderMenu(self.on_screen(list.l, list.t)));
-            }
-            None => {}
+            None => self.list_menu(false, self.on_screen(list.l, list.t)),
         }
     }
 
@@ -465,11 +482,12 @@ impl App {
     // ---------- Keyboard ----------
 
     fn new_tab(&mut self) {
-        self.open_tab(self.tab().path.clone(), true);
+        self.open_tab(places::COMPUTER.into(), true);
     }
 
     fn edit_path(&mut self) {
-        let path = self.tab().path.to_string_lossy().into_owned();
+        let path = self.tab().target().unwrap_or(Path::new(""));
+        let path = path.to_string_lossy().into_owned();
         self.begin_edit(Kind::Path, &path, (0, -1));
     }
 
@@ -481,14 +499,7 @@ impl App {
     fn sort_by(&mut self, column: Column) {
         let hidden = self.settings.hidden;
         let tab = self.tab_mut();
-        // What is new and what is large is what people look for first.
-        let descending = matches!(column, Column::Modified | Column::Size);
-        tab.sort.descending = if tab.sort.by == column {
-            !tab.sort.descending
-        } else {
-            descending
-        };
-        tab.sort.by = column;
+        tab.sort_by(column);
         tab.arrange(hidden);
         self.redraw_all();
     }
@@ -514,9 +525,11 @@ impl App {
                 (VK_RIGHT, _) => self.step(false),
                 (VK_UP, _) => self.up(),
                 (VK_RETURN, _) => {
-                    let mut paths = self.tab().selection();
-                    if paths.is_empty() {
-                        paths.push(self.tab().path.clone());
+                    let tab = self.tab();
+                    let mut paths = tab.selection();
+                    // What the shell says about a deleted file is not what it was.
+                    if paths.is_empty() || tab.shows_bin() {
+                        paths = vec![tab.path.clone()];
                     }
                     self.later.push(Later::Properties(paths));
                 }
@@ -549,9 +562,14 @@ impl App {
                     self.redraw_list();
                 }
                 (_, Some('C')) if shift => {
-                    let mut paths = self.tab().selection();
+                    let tab = self.tab();
+                    let mut paths = if tab.shows_bin() {
+                        tab.origins()
+                    } else {
+                        tab.selection()
+                    };
                     if paths.is_empty() {
-                        paths.push(self.tab().path.clone());
+                        paths.extend(tab.target().map(PathBuf::from));
                     }
                     self.copy_paths(&paths);
                 }
@@ -599,20 +617,23 @@ impl App {
     }
 
     fn move_focus(&mut self, key: u16, shift: bool, ctrl: bool) -> bool {
-        let page = (self.layout.list.h() / self.row() - 1).max(1) as isize;
+        let across = self.tab().view.across.max(1) as isize;
+        let page = (self.layout.list.h() / self.row() - 1).max(1) as isize * across;
         let by = match VIRTUAL_KEY(key) {
-            VK_UP => -1,
-            VK_DOWN => 1,
+            VK_UP => -across,
+            VK_DOWN => across,
+            VK_LEFT if across > 1 => -1,
+            VK_RIGHT if across > 1 => 1,
             VK_PRIOR => -page,
             VK_NEXT => page,
-            VK_HOME => isize::MIN + 1,
-            VK_END => isize::MAX,
+            VK_HOME | VK_END => 0,
             _ => return false,
         };
         let view = &mut self.tab_mut().view;
-        let target = match (by, view.len()) {
+        let target = match (VIRTUAL_KEY(key), view.len()) {
             (_, 0) => return true,
-            (isize::MAX, count) => count - 1,
+            (VK_HOME, _) => 0,
+            (VK_END, count) => count - 1,
             _ => view.near_focus(by).unwrap_or(0),
         };
         match (shift, ctrl) {
@@ -657,7 +678,7 @@ impl App {
 
     fn edit_key(&mut self, key: u16) -> bool {
         let (ctrl, shift, alt) = (is_held(VK_CONTROL), is_held(VK_SHIFT), is_held(VK_MENU));
-        let here = self.tab().path.clone();
+        let here = self.tab().target().map(PathBuf::from).unwrap_or_default();
         let Some(edit) = &mut self.edit else {
             return false;
         };
@@ -733,7 +754,10 @@ impl App {
     pub fn activated(&mut self, active: bool) {
         self.focused = active;
         // Drives that can be ejected are not watched, so this is the moment to look again.
-        if active && !self.tab().loading && places::is_removable(&self.tab().path) {
+        // The same goes for how much is on a drive, which only matters where it is shown.
+        let tab = self.tab();
+        let look = tab.shows_drives() || tab.target().is_some_and(places::is_removable);
+        if active && !tab.loading && look {
             self.refresh_and_select(Vec::new());
         }
         self.redraw_all();

@@ -3,6 +3,8 @@
 use super::App;
 use crate::{
     gfx::{Font, Rect},
+    loc::{Key, t},
+    places::{self, Place},
     sort::Column,
 };
 use std::path::PathBuf;
@@ -27,9 +29,13 @@ pub enum Hit {
     Search,
     ClearSearch,
     Menu,
+    Computer,
     Known(usize),
     Drive(usize),
     RecycleBin,
+    /// Puts back what is selected in the recycle bin.
+    Restore,
+    EmptyBin,
     Column(Column),
     /// A line of the list, by its position.
     Item(usize),
@@ -51,6 +57,9 @@ pub struct Layout {
     pub title: Rect,
     pub bar: Rect,
     pub side: Rect,
+    /// What can be done with the recycle bin. Empty everywhere else.
+    pub tools: Rect,
+    /// Empty above the drives, which have no columns.
     pub header: Rect,
     pub list: Rect,
     pub status: Rect,
@@ -69,9 +78,12 @@ pub const ROW: i32 = 28;
 const TITLE: i32 = 40;
 const BAR: i32 = 46;
 const SIDE: i32 = 196;
+const TOOLS: i32 = 40;
 const HEADER: i32 = 30;
 const STATUS: i32 = 28;
 const BUTTON: i32 = 32;
+/// Least width and height of a drive, with the space around it.
+const TILE: (i32, i32) = (280, 84);
 /// Width of the scroll bar and the least height of its handle.
 pub const SCROLL: i32 = 12;
 pub const HANDLE: i32 = 32;
@@ -82,8 +94,13 @@ impl App {
         (length * self.dpi as i32 + 48) / 96
     }
 
+    /// The height of a line, which consists of one file or of several drives.
     pub fn row(&self) -> i32 {
-        self.px(ROW)
+        self.px(if self.tab().shows_drives() {
+            TILE.1
+        } else {
+            ROW
+        })
     }
 
     pub fn arrange(&mut self) {
@@ -102,10 +119,19 @@ impl App {
             self.arrange_side(&mut l);
         }
         l.status = all.cut_bottom(self.px(STATUS));
-        l.header = all.cut_top(self.px(HEADER));
-        l.list = all;
         self.arrange_bar(&mut l);
-        self.arrange_columns(&mut l);
+        if self.tab().shows_bin() {
+            l.tools = all.cut_top(self.px(TOOLS));
+            self.arrange_tools(&mut l);
+        }
+        let mut across = 1;
+        if self.tab().shows_drives() {
+            across = ((all.w() - self.px(SCROLL)) / self.px(TILE.0)).max(1) as usize;
+        } else {
+            l.header = all.cut_top(self.px(HEADER));
+            self.arrange_columns(&mut l);
+        }
+        l.list = all;
         let bar = Rect {
             l: l.list.r - self.px(SCROLL),
             ..l.list
@@ -113,7 +139,23 @@ impl App {
         l.spots.push((Hit::Scroll, bar));
         self.layout = l;
         let (row, height) = (self.row(), self.layout.list.h());
-        self.tab_mut().view.scroll(0, row, height);
+        let view = &mut self.tab_mut().view;
+        view.across = across;
+        view.scroll(0, row, height);
+    }
+
+    fn arrange_tools(&mut self, l: &mut Layout) {
+        let mut row = l.tools.inset(self.px(12), self.px(5));
+        let (more, gap) = (self.px(46), self.px(8));
+        let Some(canvas) = &mut self.canvas else {
+            return;
+        };
+        for (hit, name) in [(Hit::Restore, Key::Restore), (Hit::EmptyBin, Key::EmptyBin)] {
+            let text: Vec<u16> = t(name).encode_utf16().collect();
+            let width = canvas.measure(Font::Body, &text) + more;
+            l.spots.push((hit, row.cut_left(width)));
+            row.cut_left(gap);
+        }
     }
 
     fn arrange_title(&self, l: &mut Layout) {
@@ -173,11 +215,12 @@ impl App {
     /// The last parts of the path are the ones that matter, so the first ones make room.
     fn arrange_crumbs(&mut self, l: &mut Layout) {
         let path = &self.tab().path;
-        let mut parts: Vec<PathBuf> = path
-            .ancestors()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(PathBuf::from)
-            .collect();
+        let mut parts = vec![path.clone()];
+        if self.tab().place() == Place::Folder {
+            while let Some(parent) = places::parent(&parts[parts.len() - 1]) {
+                parts.push(parent);
+            }
+        }
         parts.reverse();
         let (pad, gap) = (self.px(6), self.px(14));
         let Some(canvas) = &mut self.canvas else {
@@ -186,11 +229,7 @@ impl App {
         let mut crumbs: Vec<Crumb> = parts
             .into_iter()
             .map(|path| {
-                let name = path
-                    .file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy();
-                let text: Vec<u16> = name.trim_end_matches('\\').encode_utf16().collect();
+                let text: Vec<u16> = places::title(&path).encode_utf16().collect();
                 let width = canvas.measure(Font::Body, &text) + pad * 2;
                 Crumb {
                     path,
@@ -238,6 +277,7 @@ impl App {
                 l.spots.push((hit, rows.cut_top(height)));
             }
         };
+        place(Hit::Computer, &mut rows);
         (0..self.known.len()).for_each(|i| place(Hit::Known(i), &mut rows));
         rows.cut_top(self.px(13));
         (0..self.drives.len()).for_each(|i| place(Hit::Drive(i), &mut rows));
@@ -259,15 +299,10 @@ impl App {
             }
         };
         let size = column(92, 160);
-        // In search results, this column says where a file is.
-        let kind = column(
-            if self.tab().search.is_some() {
-                260
-            } else {
-                150
-            },
-            300,
-        );
+        // In search results, this column says where a file is, and in the recycle bin where it was.
+        let tab = self.tab();
+        let folder = tab.search.is_some() || tab.shows_bin();
+        let kind = column(if folder { 260 } else { 150 }, 300);
         let modified = column(140, 200);
         l.columns = [
             (Column::Name, row),
@@ -284,18 +319,29 @@ impl App {
 
     pub fn line(&self, position: usize) -> Rect {
         let (list, row) = (self.layout.list, self.row());
-        let width = list.w() - self.px(SCROLL);
+        let view = &self.tab().view;
+        let across = view.across.max(1);
+        let mut width = (list.w() - self.px(SCROLL)) / across as i32;
+        if self.tab().shows_drives() {
+            // A few drives in a wide window do not become wider and wider.
+            width = width.min(self.px(TILE.0 * 5 / 4));
+        }
+        let (line, column) = ((position / across) as i32, (position % across) as i32);
         Rect::sized(
-            list.l,
-            list.t + position as i32 * row - self.tab().view.top,
+            list.l + column * width,
+            list.t + line * row - view.top,
             width,
             row,
         )
     }
 
-    /// The position a point is at, which may be past the end.
-    pub fn position(&self, y: i32) -> usize {
-        ((y - self.layout.list.t + self.tab().view.top).max(0) / self.row()) as usize
+    /// The entry a point is on.
+    fn position(&self, x: i32, y: i32) -> Option<usize> {
+        let view = &self.tab().view;
+        let across = view.across.max(1);
+        let line = (y - self.layout.list.t + view.top).max(0) / self.row();
+        let first = line as usize * across;
+        (first..view.len().min(first + across)).find(|&position| self.line(position).contains(x, y))
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
@@ -307,14 +353,10 @@ impl App {
         if let Some(&(hit, _)) = spot {
             return Some(hit);
         }
-        self.layout.list.contains(x, y).then(|| {
-            let position = self.position(y);
-            if position < self.tab().view.len() {
-                Hit::Item(position)
-            } else {
-                Hit::Space
-            }
-        })
+        self.layout
+            .list
+            .contains(x, y)
+            .then(|| self.position(x, y).map_or(Hit::Space, Hit::Item))
     }
 
     pub fn area(&self, hit: Hit) -> Rect {

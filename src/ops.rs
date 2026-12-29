@@ -9,6 +9,7 @@ use crate::{
     event::{Event, Post},
     listing::long,
     query::lower,
+    recycle,
 };
 use std::{
     cell::RefCell,
@@ -21,10 +22,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::*,
-        Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY,
-        System::Com::*,
-        UI::Shell::{Common::ITEMIDLIST, *},
+        Foundation::*, Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY, System::Com::*, UI::Shell::*,
     },
     core::{HRESULT, HSTRING, PCWSTR, Ref, Result},
 };
@@ -38,10 +36,10 @@ pub enum Step {
         from: PathBuf,
         to: PathBuf,
     },
-    /// `item` is how the shell finds the file in the recycle bin.
+    /// `place` is where the file is now, in the recycle bin.
     Recycled {
         from: PathBuf,
-        item: Vec<u8>,
+        place: PathBuf,
     },
 }
 
@@ -57,6 +55,10 @@ pub enum Job {
     Recycle(Vec<PathBuf>),
     /// Without the recycle bin. Windows asks first.
     Delete(Vec<PathBuf>),
+    /// Out of the recycle bin, and gone. Nobody asks any more.
+    Purge(Vec<PathBuf>),
+    /// Out of the recycle bin, each to where it was.
+    Restore(Vec<Deleted>),
     Rename {
         path: PathBuf,
         name: String,
@@ -65,6 +67,12 @@ pub enum Job {
         path: PathBuf,
     },
     Undo(Vec<Step>),
+}
+
+/// A file in the recycle bin.
+pub struct Deleted {
+    pub from: PathBuf,
+    pub place: PathBuf,
 }
 
 #[derive(Default)]
@@ -102,9 +110,32 @@ pub fn run(job: Job) -> Outcome {
             error: None,
         };
     }
+    // What may be gone from the recycle bin afterwards.
+    let left: Vec<PathBuf> = match &job {
+        Job::Purge(places) => places.clone(),
+        Job::Restore(files) => files.iter().map(|file| file.place.clone()).collect(),
+        Job::Undo(steps) => {
+            let places = steps.iter().filter_map(|step| match step {
+                Step::Recycled { place, .. } => Some(place.clone()),
+                _ => None,
+            });
+            places.collect()
+        }
+        _ => Vec::new(),
+    };
+    let restore = matches!(job, Job::Restore(_));
     let done = Rc::new(RefCell::new(Done::default()));
     let result = unsafe { perform(job, done.clone()) };
-    let done = done.take();
+    let mut done = done.take();
+    recycle::left(left.into_iter());
+    if restore {
+        // Undoing that means to delete it again, and not to put it where it was in the bin.
+        for step in &mut done.steps {
+            if let Step::Moved { to, .. } = step {
+                *step = Step::Created(std::mem::take(to));
+            }
+        }
+    }
     let error = match result {
         // The user changed their mind, and knows.
         Err(e) if e.code() == E_ABORT || e.code() == CANCELLED => None,
@@ -158,6 +189,17 @@ unsafe fn perform(job: Job, done: Rc<RefCell<Done>>) -> Result<()> {
                     operation.DeleteItem(&item(&path)?, None)?;
                 }
             }
+            Job::Purge(places) => {
+                flags = FOF_NOCONFIRMATION;
+                for place in places {
+                    operation.DeleteItem(&item(&place)?, None)?;
+                }
+            }
+            Job::Restore(files) => {
+                for Deleted { from, place } in files {
+                    restore(&operation, &place, &from)?;
+                }
+            }
             Job::Rename { path, name } => {
                 operation.RenameItem(&item(&path)?, &HSTRING::from(name), None)?;
             }
@@ -171,22 +213,14 @@ unsafe fn perform(job: Job, done: Rc<RefCell<Done>>) -> Result<()> {
             }
             Job::Undo(steps) => {
                 for step in steps.iter().rev() {
-                    let (what, back_to) = match step {
+                    match step {
                         Step::Created(path) => {
                             flags |= FOFX_RECYCLEONDELETE;
                             operation.DeleteItem(&item(path)?, None)?;
-                            continue;
                         }
-                        Step::Moved { from, to } => (item(to)?, from),
-                        Step::Recycled { from, item } => {
-                            let list = item.as_ptr().cast::<ITEMIDLIST>();
-                            (SHCreateItemFromIDList::<IShellItem>(list)?, from)
-                        }
-                    };
-                    let (Some(folder), Some(name)) = (back_to.parent(), back_to.file_name()) else {
-                        continue;
-                    };
-                    operation.MoveItem(&what, &item(folder)?, &HSTRING::from(name), None)?;
+                        Step::Moved { from, to } => restore(&operation, to, from)?,
+                        Step::Recycled { from, place } => restore(&operation, place, from)?,
+                    }
                 }
             }
         }
@@ -194,6 +228,16 @@ unsafe fn perform(job: Job, done: Rc<RefCell<Done>>) -> Result<()> {
         operation.Advise(&sink)?;
         operation.PerformOperations()
     }
+}
+
+/// Puts something back where it was. The folder around it may be gone in the meantime.
+unsafe fn restore(operation: &IFileOperation, now: &Path, before: &Path) -> Result<()> {
+    let (Some(folder), Some(name)) = (before.parent(), before.file_name()) else {
+        return Ok(());
+    };
+    // If that fails, the next line says why.
+    let _ = std::fs::create_dir_all(folder);
+    unsafe { operation.MoveItem(&item(now)?, &item(folder)?, &HSTRING::from(name), None) }
 }
 
 unsafe fn item(path: &Path) -> Result<IShellItem> {
@@ -337,19 +381,9 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         recycled: Ref<IShellItem>,
     ) -> Result<()> {
         // Nothing new means that the file is gone for good.
-        if let (Some(from), Some(recycled)) = (path_of(item), recycled.as_ref())
-            && let Ok(list) = unsafe { SHGetIDListFromObject(recycled) }
-        {
-            let item = unsafe {
-                let bytes = ILGetSize(Some(list)) as usize;
-                let copy = std::slice::from_raw_parts(list.cast::<u8>(), bytes).to_vec();
-                CoTaskMemFree(Some(list.cast()));
-                copy
-            };
-            self.0
-                .borrow_mut()
-                .steps
-                .push(Step::Recycled { from, item });
+        if let (Some(from), Some(place)) = (path_of(item), path_of(recycled)) {
+            let step = Step::Recycled { from, place };
+            self.0.borrow_mut().steps.push(step);
         }
         Ok(())
     }
@@ -442,8 +476,88 @@ mod tests {
         let outcome = done(Job::Recycle(vec![a.clone()]));
         assert!(!a.exists());
         assert_eq!(outcome.steps.len(), 1);
+        let [Step::Recycled { place, .. }] = &outcome.steps[..] else {
+            panic!("{:?}", outcome.steps);
+        };
+        let name = place.file_name().unwrap().to_string_lossy();
+        let note = place.with_file_name(name.replace("$R", "$I"));
+        assert!(note.exists());
         done(Job::Undo(outcome.steps));
         assert_eq!(fs::read_to_string(&a).unwrap(), "a");
+        assert!(!note.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Deletes a file and returns where it is then, and where the note about it is.
+    fn recycled(path: &Path) -> (Deleted, PathBuf) {
+        let outcome = done(Job::Recycle(vec![path.into()]));
+        let [Step::Recycled { from, place }] = &outcome.steps[..] else {
+            panic!("{:?}", outcome.steps);
+        };
+        assert_eq!(from, path);
+        let name = place.file_name().unwrap().to_string_lossy();
+        let note = place.with_file_name(name.replace("$R", "$I"));
+        assert!(place.exists() && note.exists(), "{place:?}");
+        let (from, place) = (from.clone(), place.clone());
+        (Deleted { from, place }, note)
+    }
+
+    #[test]
+    fn a_deleted_file_is_in_the_bin_and_can_be_restored_from_there() {
+        let root = folder("restore");
+        let sub = root.join("to").join("deep");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("a.txt"), "deep").unwrap();
+        let file = sub.join("a.txt");
+        let (deleted, note) = recycled(&file);
+        let place = deleted.place.clone();
+        let listing = recycle::Bin::new().read().unwrap();
+        let index = listing.find(&place).expect("not in the bin");
+        assert_eq!(
+            (listing.origin(index), listing.entries[index].size),
+            (file.clone(), 4)
+        );
+
+        // Its folder is gone as well, and comes back with it.
+        fs::remove_dir_all(root.join("to")).unwrap();
+        let outcome = done(Job::Restore(vec![deleted]));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "deep");
+        assert!(!place.exists() && !note.exists());
+
+        // Undoing that deletes it again, so that it can be restored once more.
+        assert_eq!(outcome.steps, [Step::Created(file.clone())]);
+        done(Job::Undo(outcome.steps));
+        assert!(!file.exists());
+        let listing = recycle::Bin::new().read().unwrap();
+        let mut all = 0..listing.entries.len();
+        let again = all.find(|&i| listing.origin(i) == file).unwrap();
+        // Tests leave nothing behind in the recycle bin.
+        done(Job::Restore(vec![Deleted {
+            from: file.clone(),
+            place: listing.path(again),
+        }]));
+        assert!(file.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_is_purged_is_gone_together_with_its_note() {
+        // Not the real recycle bin: nothing in there is any business of a test.
+        let root = folder("purge");
+        recycle::tests::put(&root, "AAAAAA.txt", r"C:\x\a.txt", 1, 1, 2);
+        recycle::tests::put(&root, "BBBBBB.txt", r"C:\x\b.txt", 1, 1, 2);
+        let name = |name: &str| root.join(name);
+        fs::create_dir(name("$RCCCCCC")).unwrap();
+        fs::write(name("$RCCCCCC").join("inside"), "x").unwrap();
+        fs::write(name("$ICCCCCC"), "note").unwrap();
+        let outcome = done(Job::Purge(vec![name("$RAAAAAA.txt"), name("$RCCCCCC")]));
+        assert_eq!(outcome.steps, []);
+        for gone in ["$RAAAAAA.txt", "$IAAAAAA.txt", "$RCCCCCC", "$ICCCCCC"] {
+            assert!(!name(gone).exists(), "{gone}");
+        }
+        for left in ["$RBBBBBB.txt", "$IBBBBBB.txt", "b.txt"] {
+            assert!(name(left).exists(), "{left}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -460,6 +574,13 @@ mod tests {
         assert_eq!(fs::read_to_string(&outcome.new[0]).unwrap(), "a");
         done(Job::Undo(outcome.steps));
         assert!(a.exists() && !outcome.new[0].exists());
+        let listing = recycle::Bin::new().read().unwrap();
+        let mut all = 0..listing.entries.len();
+        let entry = all.find(|&i| listing.origin(i) == outcome.new[0]).unwrap();
+        done(Job::Restore(vec![Deleted {
+            from: outcome.new[0].clone(),
+            place: listing.path(entry),
+        }]));
         fs::remove_dir_all(root).unwrap();
     }
 

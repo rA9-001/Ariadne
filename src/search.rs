@@ -40,14 +40,17 @@ const SOME: usize = 500;
 const OLD: i64 = 25;
 
 impl Search {
-    pub fn start(root: PathBuf, text: &str, turn: u64, post: Post) -> Self {
+    /// Looks below each of these folders, one after the other.
+    pub fn start(roots: Vec<PathBuf>, text: &str, turn: u64, post: Post) -> Self {
         let search = Self {
             stop: Arc::default(),
             folders: Arc::default(),
             running: true,
         };
         let task = Task {
-            root,
+            root: PathBuf::new(),
+            first: true,
+            last: false,
             query: Query::new(text),
             place: settings::cache().filter(|_| !index::sees_mixtures()),
             turn,
@@ -55,7 +58,7 @@ impl Search {
             stop: search.stop.clone(),
             folders: search.folders.clone(),
         };
-        thread::spawn(move || task.run());
+        thread::spawn(move || task.run_all(roots));
         search
     }
 }
@@ -68,6 +71,10 @@ impl Drop for Search {
 
 struct Task {
     root: PathBuf,
+    /// Nothing was found yet in another folder.
+    first: bool,
+    /// There is no other folder after this one.
+    last: bool,
     query: Query,
     /// Where the index is.
     place: Option<PathBuf>,
@@ -78,6 +85,17 @@ struct Task {
 }
 
 impl Task {
+    fn run_all(mut self, roots: Vec<PathBuf>) {
+        let count = roots.len();
+        for (i, root) in roots.into_iter().enumerate() {
+            if self.stop.load(Relaxed) {
+                return;
+            }
+            (self.root, self.first, self.last) = (root, i == 0, i + 1 == count);
+            self.run();
+        }
+    }
+
     fn run(&self) {
         // What an old index says is on display, and is being checked.
         let mut early = false;
@@ -111,7 +129,8 @@ impl Task {
                     }
                     return;
                 }
-                if !known.current && !early {
+                // Replacing it would also take away what was found before.
+                if !known.current && !early && self.first {
                     let results = Results::new(self, false);
                     walk.below(&self.root, volume.id, 0, || results.finder(None));
                     early = results.send(false) > 0;
@@ -201,7 +220,7 @@ impl<'a> Results<'a> {
         self.task.post.send(Event::Found {
             turn: self.task.turn,
             batch,
-            done,
+            done: done && self.task.last,
             replace: done && self.check,
         });
     }
@@ -386,6 +405,8 @@ mod tests {
         let (post, events) = channel();
         let task = Task {
             root: root.to_path_buf(),
+            first: true,
+            last: true,
             query: Query::new(text),
             place: Some(place.to_path_buf()),
             turn: 1,
@@ -612,6 +633,36 @@ mod tests {
         }
         assert_eq!(index(&root, &place).unwrap().tops().len(), 1);
         assert_eq!(search(&root, &place, "*"), everything(&root));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn several_folders_are_searched_as_if_they_were_one() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let (base, root, place) = folders("together");
+        let roots: Vec<_> = ["a", "b", "c"].map(|name| root.join(name)).into();
+        for folder in &roots {
+            fs::create_dir_all(folder.join("deep")).unwrap();
+            fs::write(folder.join("deep").join("file"), "x").unwrap();
+        }
+        for round in 0..3 {
+            let (task, events) = task(&root, &place, "file");
+            task.run_all(roots.clone());
+            let mut ends = Vec::new();
+            let mut files = Vec::new();
+            for event in events.try_iter() {
+                if let Event::Found { batch, done, .. } = event {
+                    files.extend((0..batch.entries.len()).map(|i| batch.path(i)));
+                    ends.push(done);
+                }
+            }
+            files.sort();
+            let expected: Vec<_> = roots.iter().map(|root| root.join("deep\\file")).collect();
+            assert_eq!(files, expected, "{round}");
+            // Only the last one says that nothing more will come.
+            let end = ends.iter().position(|&done| done);
+            assert_eq!(end, Some(ends.len() - 1), "{round}");
+        }
         fs::remove_dir_all(base).unwrap();
     }
 

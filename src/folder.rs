@@ -6,9 +6,12 @@
 use crate::{
     event::{Event, Post},
     listing::{Listing, verbatim},
-    places, sort,
+    places::{self, Place},
+    recycle::Bin,
+    sort,
 };
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -52,7 +55,33 @@ struct Signals {
     refresh: Signal,
 }
 
-/// Keeps the window up to date about one folder until it is dropped.
+/// What is read.
+enum Source {
+    Folder(PathBuf),
+    /// Consists of several folders, one on each drive.
+    Bin(Bin),
+}
+
+impl Source {
+    fn read(&mut self) -> io::Result<Listing> {
+        match self {
+            Self::Folder(path) => Listing::read(path),
+            Self::Bin(bin) => bin.read(),
+        }
+    }
+
+    /// Where something changes when what is read does.
+    fn watched(&self) -> &[PathBuf] {
+        match self {
+            // A watched drive cannot be ejected.
+            Self::Folder(path) if places::is_removable(path) => &[],
+            Self::Folder(path) => std::slice::from_ref(path),
+            Self::Bin(bin) => bin.folders(),
+        }
+    }
+}
+
+/// Keeps the window up to date about one folder, or the recycle bin, until it is dropped.
 pub struct Folder(Arc<Signals>);
 
 impl Folder {
@@ -63,7 +92,14 @@ impl Folder {
             refresh: Signal::new(),
         });
         let folder = Self(signals.clone());
-        thread::spawn(move || follow(&path, turn, &signals, &post));
+        thread::spawn(move || {
+            let source = if Place::of(&path) == Place::RecycleBin {
+                Source::Bin(Bin::new())
+            } else {
+                Source::Folder(path)
+            };
+            follow(source, turn, &signals, &post)
+        });
         folder
     }
 
@@ -81,18 +117,17 @@ impl Drop for Folder {
 /// Changes rarely come alone. This is how long the thread waits for the rest of them.
 const PAUSE: Duration = Duration::from_millis(60);
 
-fn follow(path: &Path, turn: u64, signals: &Signals, post: &Post) {
-    // A watched drive cannot be ejected.
-    let mut watch = if places::is_removable(path) {
-        None
-    } else {
-        Watch::new(path)
-    };
+fn follow(mut source: Source, turn: u64, signals: &Signals, post: &Post) {
+    let mut watches: Vec<Watch> = source
+        .watched()
+        .iter()
+        .filter_map(|path| Watch::new(path))
+        .collect();
     let mut last = 0;
     let mut asked = true;
     loop {
         let started = Instant::now();
-        let result = Listing::read(path).map(|mut listing| {
+        let result = source.read().map(|mut listing| {
             sort::by_name(&mut listing);
             listing
         });
@@ -105,10 +140,10 @@ fn follow(path: &Path, turn: u64, signals: &Signals, post: &Post) {
         last = now;
 
         let mut handles = vec![signals.stop.0, signals.refresh.0];
-        handles.extend(watch.as_ref().map(|watch| *watch.changed));
-        match unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0 {
+        handles.extend(watches.iter().map(|watch| *watch.changed));
+        match unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0 as usize {
             1 => asked = true,
-            2 => {
+            which if (2..handles.len()).contains(&which) => {
                 asked = false;
                 // A folder that takes long to read is not read all the time, unless somebody asks.
                 let pause = PAUSE.max(took * 10).as_millis() as u32;
@@ -118,8 +153,8 @@ fn follow(path: &Path, turn: u64, signals: &Signals, post: &Post) {
                     _ => asked = true,
                 }
                 // Watch again before reading again.
-                if watch.as_mut().is_some_and(|watch| !watch.next()) {
-                    watch = None;
+                if !watches[which - 2].next() {
+                    watches.remove(which - 2);
                 }
             }
             _ => return,

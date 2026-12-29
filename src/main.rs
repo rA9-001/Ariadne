@@ -13,6 +13,7 @@ mod loc;
 mod ops;
 mod places;
 mod query;
+mod recycle;
 mod registry;
 mod search;
 mod settings;
@@ -42,8 +43,7 @@ fn main() {
         "--remove" => return takeover.turn_off(),
         _ => {}
     }
-    let home = std::env::var_os("USERPROFILE").map_or_else(|| r"C:\".into(), PathBuf::from);
-    let (folder, select) = target(&argument).unwrap_or((home, None));
+    let (folder, select) = target(&argument).unwrap_or((places::COMPUTER.into(), None));
     ui::run(folder, select, settings);
 }
 
@@ -68,6 +68,9 @@ fn target(argument: &str) -> Option<(PathBuf, Option<PathBuf>)> {
 
 /// A complete path without "." and "..", as it was meant from within `base`.
 fn clean(base: &Path, text: &str) -> PathBuf {
+    if let Some(place) = places::special(text) {
+        return place;
+    }
     let text = text.replace('/', "\\");
     // "C:" alone would be whatever folder was last used on that drive.
     let is_drive = text.len() == 2 && text.ends_with(':');
@@ -118,6 +121,9 @@ mod tests {
             Path::new(r"\\nas\films\new")
         );
         assert_eq!(clean(base, "C:/Users/").as_os_str(), r"C:\Users");
+        let bin = Path::new(places::RECYCLE_BIN);
+        assert_eq!(clean(base, "shell:recyclebinfolder"), bin);
+        assert_eq!(clean(base, places::RECYCLE_BIN), bin);
     }
 
     #[test]

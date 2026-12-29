@@ -32,6 +32,8 @@ pub enum Key {
     Extension(Vec<u16>),
     /// A program, a link or a folder with an icon of its own.
     File(PathBuf),
+    /// A drive, in twice the size.
+    Drive(PathBuf),
 }
 
 pub struct Loaded {
@@ -191,7 +193,8 @@ impl Icons {
 
     /// Files that changed may look different now.
     pub fn forget_files(&mut self) {
-        self.slots.retain(|key, _| !matches!(key, Key::File(_)));
+        self.slots
+            .retain(|key, _| !matches!(key, Key::File(_) | Key::Drive(_)));
     }
 
     /// Loads what the frame that was just drawn is missing. If it was only a part of the list, the
@@ -260,10 +263,16 @@ fn work(queue: &(Mutex<Queue>, Condvar), post: Post) {
     }
 }
 
+/// `size` is the one of a small icon.
 unsafe fn icon(key: Key, size: i32) -> Loaded {
     let mut info = SHFILEINFOW::default();
     let own = unsafe { GetSystemMetrics(SM_CXSMICON) };
-    let which = if size <= own {
+    let room = if matches!(key, Key::Drive(_)) {
+        size * 2
+    } else {
+        size
+    };
+    let which = if room <= own {
         SHGFI_SMALLICON
     } else {
         SHGFI_LARGEICON
@@ -278,9 +287,11 @@ unsafe fn icon(key: Key, size: i32) -> Loaded {
                 .collect();
             (HSTRING::from_wide(&name), FILE_ATTRIBUTE_NORMAL)
         }
-        Key::File(path) => (HSTRING::from(path.as_path()), FILE_FLAGS_AND_ATTRIBUTES(0)),
+        Key::File(path) | Key::Drive(path) => {
+            (HSTRING::from(path.as_path()), FILE_FLAGS_AND_ATTRIBUTES(0))
+        }
     };
-    if matches!(key, Key::File(_)) {
+    if matches!(key, Key::File(_) | Key::Drive(_)) {
         flags |= SHGFI_ADDOVERLAYS;
     } else {
         // No such file is looked for: the name alone says enough.
@@ -296,7 +307,7 @@ unsafe fn icon(key: Key, size: i32) -> Loaded {
         );
         let end = info.szTypeName.iter().position(|&c| c == 0).unwrap_or(0);
         let kind = info.szTypeName[..end].to_vec();
-        let image = (!info.hIcon.is_invalid()).then(|| from_icon(info.hIcon).fit(size));
+        let image = (!info.hIcon.is_invalid()).then(|| from_icon(info.hIcon).fit(room));
         let _ = DestroyIcon(info.hIcon);
         Loaded {
             key,
@@ -375,12 +386,14 @@ mod tests {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let program = Key::File(r"C:\Windows\explorer.exe".into());
         let text = Key::Extension("txt".encode_utf16().collect());
-        for key in [Key::Folder, text, program] {
+        let drive = Key::Drive(r"C:\".into());
+        for key in [Key::Folder, text, program, drive] {
             for size in [16, 20, 32] {
                 let loaded = unsafe { icon(key.clone(), size) };
                 assert!(!loaded.kind.is_empty());
                 let image = loaded.image.expect("no icon");
-                assert!(image.width.max(image.height) <= size);
+                let room = if matches!(key, Key::Drive(_)) { 2 } else { 1 };
+                assert!(image.width.max(image.height) <= size * room);
                 assert!(image.pixels.iter().any(|pixel| pixel >> 24 == 255));
                 assert!(image.pixels.iter().any(|pixel| pixel >> 24 == 0));
             }

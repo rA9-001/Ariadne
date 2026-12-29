@@ -1,13 +1,16 @@
-//! The drives and the user's own folders.
+//! The drives, the user's own folders, and the places that are not a folder on a disk.
 
 use crate::{
     event::{Event, Post},
+    listing::{Listing, Raw},
     loc::{Key, t},
 };
 use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
+    sync::mpsc::channel,
     thread,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -17,6 +20,63 @@ use windows::{
     },
     core::{GUID, HSTRING},
 };
+
+/// "This PC", which shows the drives. This is the name the shell has for it.
+pub const COMPUTER: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+/// The same for the recycle bin.
+pub const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+
+/// What a path leads to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    /// A folder on a disk, or on the network.
+    Folder,
+    Computer,
+    RecycleBin,
+}
+
+impl Place {
+    pub fn of(path: &Path) -> Self {
+        match path.as_os_str() {
+            path if path == COMPUTER => Self::Computer,
+            path if path == RECYCLE_BIN => Self::RecycleBin,
+            _ => Self::Folder,
+        }
+    }
+}
+
+/// The path of a place that is not a folder, if that is what somebody wrote.
+pub fn special(text: &str) -> Option<PathBuf> {
+    let names = [
+        (COMPUTER, [COMPUTER, "shell:MyComputerFolder"]),
+        (RECYCLE_BIN, [RECYCLE_BIN, "shell:RecycleBinFolder"]),
+    ];
+    let is = |name: &str| name.eq_ignore_ascii_case(text);
+    let mut all = names.iter();
+    all.find(|(_, names)| names.iter().any(|name| is(name)))
+        .map(|(path, _)| path.into())
+}
+
+/// The way up. Above the drives is the place that shows all of them.
+pub fn parent(path: &Path) -> Option<PathBuf> {
+    match (Place::of(path), path.parent()) {
+        (Place::Computer, _) => None,
+        (Place::Folder, Some(parent)) => Some(parent.into()),
+        _ => Some(COMPUTER.into()),
+    }
+}
+
+/// What a place is called: the last part of its path, or its name in the current language.
+pub fn title(path: &Path) -> String {
+    match Place::of(path) {
+        Place::Computer => t(Key::Computer).into(),
+        Place::RecycleBin => t(Key::RecycleBin).into(),
+        Place::Folder => {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            name.to_string_lossy().trim_end_matches('\\').to_owned()
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drive {
@@ -63,13 +123,39 @@ pub fn is_removable(path: &Path) -> bool {
         .is_some_and(|root| matches!(kind(root), DRIVE_REMOVABLE | DRIVE_CDROM))
 }
 
-fn drive(letter: u8) -> Option<Drive> {
-    let root = PathBuf::from(format!("{}:\\", letter as char));
-    let kind = kind(&root);
-    if matches!(kind, DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR) {
-        return None;
+/// The drives as entries of a listing.
+pub fn listing(drives: &[Drive]) -> Listing {
+    let mut listing = Listing::default();
+    for drive in drives {
+        let title: Vec<u16> = drive.title().encode_utf16().collect();
+        let raw = Raw::new(&title, FILE_ATTRIBUTE_DIRECTORY.0, 0, 0);
+        listing.push_placed(&drive.root, Path::new(""), &raw);
     }
-    let path = HSTRING::from(root.as_path());
+    listing
+}
+
+/// The drives on which looking at everything does not take forever.
+pub fn searchable(drives: &[Drive]) -> Vec<PathBuf> {
+    let local = |drive: &&Drive| matches!(drive.kind, DRIVE_FIXED | DRIVE_REMOVABLE);
+    let drives = drives.iter().filter(local).filter(|drive| drive.total > 0);
+    drives.map(|drive| drive.root.clone()).collect()
+}
+
+/// All drives there are, without looking at any of them.
+fn roots() -> impl Iterator<Item = PathBuf> {
+    let letters = unsafe { GetLogicalDrives() };
+    let present = (0..26u8).filter(move |i| letters & 1 << i != 0);
+    present.map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char)))
+}
+
+/// The drives that are built in, or behave like it.
+pub fn disks() -> Vec<PathBuf> {
+    roots().filter(|root| kind(root) == DRIVE_FIXED).collect()
+}
+
+/// Asks a drive about itself, which takes seconds if it sleeps or is not reachable.
+fn ask(drive: &mut Drive) {
+    let path = HSTRING::from(drive.root.as_path());
     let mut name = [0u16; 64];
     let (mut free, mut total) = (0, 0);
     unsafe {
@@ -78,29 +164,56 @@ fn drive(letter: u8) -> Option<Drive> {
         let _ = GetDiskFreeSpaceExW(&path, Some(&mut free), Some(&mut total), None);
     }
     let end = name.iter().position(|&c| c == 0).unwrap_or(0);
-    let name = String::from_utf16_lossy(&name[..end]);
-    Some(Drive {
-        root,
-        name,
-        kind,
-        free,
-        total,
-    })
+    drive.name = String::from_utf16_lossy(&name[..end]);
+    (drive.free, drive.total) = (free, total);
 }
 
-/// Looks at every drive on a thread of its own: one that sleeps or is not reachable takes seconds.
-pub fn load_drives(post: Post) {
+/// Nobody waits longer than this for a drive before seeing the others.
+const PATIENCE: Duration = Duration::from_millis(100);
+
+/// Looks at every drive on a thread of its own. Those that do not answer in time are shown the way
+/// they were `before`, and once more when they do.
+pub fn load_drives(before: Vec<Drive>, post: Post) {
     thread::spawn(move || {
-        let letters = unsafe { GetLogicalDrives() };
-        let present = (0..26u8).filter(|i| letters & 1 << i != 0);
-        let drives: Vec<_> = present
-            .map(|i| thread::spawn(move || drive(b'A' + i)))
-            .collect();
-        let drives = drives
-            .into_iter()
-            .filter_map(|drive| drive.join().ok().flatten())
-            .collect();
-        post.send(Event::Drives(drives));
+        let drive = |root: PathBuf| {
+            let kind = kind(&root);
+            let known = before.iter().find(|drive| drive.root == root);
+            known
+                .filter(|drive| drive.kind == kind)
+                .cloned()
+                .unwrap_or(Drive {
+                    root,
+                    name: String::new(),
+                    kind,
+                    free: 0,
+                    total: 0,
+                })
+        };
+        let mut drives: Vec<Drive> = roots().map(drive).collect();
+        let (sender, answers) = channel();
+        for (i, drive) in drives.iter().enumerate() {
+            let (mut drive, sender) = (drive.clone(), sender.clone());
+            thread::spawn(move || {
+                ask(&mut drive);
+                let _ = sender.send((i, drive));
+            });
+        }
+        drop(sender);
+        let end = Instant::now() + PATIENCE;
+        let mut left = drives.len();
+        while left > 0 {
+            let wait = end.saturating_duration_since(Instant::now());
+            let Ok((i, drive)) = answers.recv_timeout(wait) else {
+                break;
+            };
+            drives[i] = drive;
+            left -= 1;
+        }
+        post.send(Event::Drives(drives.clone()));
+        for (i, drive) in answers.iter().take(left) {
+            drives[i] = drive;
+            post.send(Event::Drives(drives.clone()));
+        }
     });
 }
 

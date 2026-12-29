@@ -72,6 +72,7 @@ pub fn tf(key: Key, args: &[&str]) -> String {
 
 texts! {
     // ---------- Places ----------
+    Computer: "This PC", "Dieser PC";
     Profile: "Home", "Benutzerordner";
     Desktop: "Desktop", "Desktop";
     Downloads: "Downloads", "Downloads";
@@ -86,18 +87,22 @@ texts! {
     DriveNetwork: "Network Drive", "Netzlaufwerk";
     DriveDisc: "Disc Drive", "CD-Laufwerk";
     Free: "{0} free", "{0} frei";
+    Used: "{0} of {1} used", "{0} von {1} belegt";
 
     // ---------- List ----------
     ColumnName: "Name", "Name";
     ColumnModified: "Modified", "Geändert";
+    ColumnDeleted: "Deleted", "Gelöscht";
     ColumnKind: "Type", "Typ";
     ColumnFolder: "Folder", "Ordner";
     ColumnSize: "Size", "Größe";
     Empty: "This folder is empty", "Dieser Ordner ist leer";
+    BinIsEmpty: "The recycle bin is empty", "Der Papierkorb ist leer";
     NoMatches: "Nothing here matches", "Hier passt nichts";
 
     // ---------- Bars ----------
     SearchHint: "Filter — Enter searches below", "Filtern — Enter sucht tiefer";
+    FilterHint: "Filter", "Filtern";
     Items: "{0} items", "{0} Elemente";
     OneItem: "1 item", "1 Element";
     Selected: "{0} of {1} selected", "{0} von {1} ausgewählt";
@@ -112,6 +117,8 @@ texts! {
     Undo: "Undo", "Rückgängig";
     ShowHidden: "Hidden files", "Versteckte Dateien";
     EmptyBin: "Empty the recycle bin", "Papierkorb leeren";
+    Restore: "Restore", "Wiederherstellen";
+    DeleteForever: "Delete permanently", "Endgültig löschen";
     Open: "Open", "Öffnen";
     Default: "Open all folders in Ariadne", "Alle Ordner in Ariadne öffnen";
     OpenInAriadne: "Open in Ariadne", "In Ariadne öffnen";
@@ -130,6 +137,15 @@ texts! {
     BadName:
         "A name cannot contain any of these: \\ / : * ? \" < > |",
         "Diese Zeichen gehen in Namen nicht: \\ / : * ? \" < > |";
+    DeleteOne:
+        "Delete “{0}” permanently?\n\nIt cannot be restored after that.",
+        "„{0}“ endgültig löschen?\n\nDas lässt sich danach nicht wiederherstellen.";
+    DeleteMany:
+        "Delete {0} items permanently?\n\nThey cannot be restored after that.",
+        "{0} Elemente endgültig löschen?\n\nSie lassen sich danach nicht wiederherstellen.";
+    RestoreFirst:
+        "To open it, restore it first",
+        "Zum Öffnen erst wiederherstellen";
     NothingToUndo: "There is nothing to undo", "Es gibt nichts rückgängig zu machen";
     PathCopied: "Path copied", "Pfad kopiert";
 }

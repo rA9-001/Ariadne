@@ -12,6 +12,7 @@ use crate::{
     folder,
     listing::Listing,
     query::Query,
+    recycle,
     search::Search,
     sort::{self, Column, Sort},
 };
@@ -85,7 +86,7 @@ fn speed() {
 /// Everything a search finds, and how many folders it went through.
 fn find(folder: &Path, text: &str) -> (Listing, u64) {
     let (post, events) = channel();
-    let search = Search::start(folder.to_path_buf(), text, 0, Post(post));
+    let search = Search::start(vec![folder.to_path_buf()], text, 0, Post(post));
     let mut all = Listing::default();
     for event in events {
         if let Event::Found { batch, replace, .. } = event {
@@ -112,4 +113,25 @@ fn speed_of_search() {
         let (all, folders) = find(&folder, text);
         println!("  {} found in {folders} folders", all.entries.len());
     }
+}
+
+/// A recycle bin with a lot in it, made for this and not the real one.
+#[test]
+#[ignore = "measures, and does not test"]
+fn speed_of_the_recycle_bin() {
+    const FILES: u64 = 10_000;
+    let folder = std::env::temp_dir().join("ariadne-speed-bin");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    for i in 0..FILES {
+        let from = format!(r"C:\some folder\{}\file {i}.txt", i % 100);
+        recycle::tests::put(&folder, &format!("{i:06}.txt"), &from, i, i as i64, 2);
+    }
+    let bin = || recycle::Bin::of([folder.clone()].into_iter());
+    println!("\n{FILES} files in the recycle bin");
+    time("read for the first time", 10, || bin().read().unwrap());
+    let mut bin = bin();
+    assert_eq!(bin.read().unwrap().entries.len() as u64, FILES);
+    time("read again after a change", RUNS, || bin.read().unwrap());
+    std::fs::remove_dir_all(folder).unwrap();
 }

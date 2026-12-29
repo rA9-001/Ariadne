@@ -17,8 +17,8 @@ use crate::{
     icons::Icons,
     listing::Listing,
     loc::{Key, t, tf},
-    ops::{self, Job, Step},
-    places::{self, Drive, Known},
+    ops::{self, Deleted, Job, Step},
+    places::{self, Drive, Known, Place},
     search::Search,
     settings::Settings,
     shell,
@@ -140,7 +140,7 @@ pub fn run(path: PathBuf, select: Option<PathBuf>, settings: Settings) {
         layout: Layout::default(),
         settings,
         icons: Icons::new(post.clone()),
-        post: post.clone(),
+        post,
         events,
         tabs: vec![tab],
         active: 0,
@@ -165,7 +165,9 @@ pub fn run(path: PathBuf, select: Option<PathBuf>, settings: Settings) {
     };
     // The disk, the shell and the window need time, and not each other.
     app.read();
-    places::load_drives(post);
+    if !app.tab().shows_drives() {
+        app.load_drives();
+    }
     let known = thread::spawn(places::known);
     let icon = thread::spawn(frame::load_icon);
     let Some(window) = frame::create(&app) else {
@@ -242,6 +244,7 @@ impl App {
 
     /// The list and what is said about it.
     fn redraw_list(&self) {
+        self.redraw(self.layout.tools);
         self.redraw(self.layout.list);
         self.redraw(self.layout.status);
     }
@@ -254,7 +257,27 @@ impl App {
         let (turn, post) = (self.turn, self.post.clone());
         let tab = self.tab_mut();
         tab.turn = turn;
-        tab.folder = Some(Folder::open(tab.path.clone(), turn, post));
+        if tab.shows_drives() {
+            self.show_drives();
+            self.load_drives();
+        } else {
+            tab.folder = Some(Folder::open(tab.path.clone(), turn, post));
+        }
+    }
+
+    fn load_drives(&self) {
+        places::load_drives(self.drives.clone(), self.post.clone());
+    }
+
+    /// Puts the drives into the tab, if it shows them and any are known yet.
+    fn show_drives(&mut self) {
+        if self.tab().shows_drives() && !self.drives.is_empty() {
+            let listing = places::listing(&self.drives);
+            let tab = self.tab_mut();
+            tab.loading = false;
+            tab.fill(listing, false);
+            self.redraw_all();
+        }
     }
 
     /// Most folders are there within a few milliseconds. Waiting for them saves showing an empty
@@ -297,15 +320,16 @@ impl App {
     }
 
     fn up(&mut self) {
-        if let Some(parent) = self.tab().path.parent() {
-            self.go(parent.to_path_buf());
+        if let Some(parent) = places::parent(&self.tab().path) {
+            self.go(parent);
         }
     }
 
-    /// Reads the folder again, and selects `wanted` if that is not empty.
+    /// Reads the folder and the drives again, and selects `wanted` if that is not empty.
     fn refresh_and_select(&mut self, wanted: Vec<PathBuf>) {
+        self.load_drives();
         let tab = self.tab_mut();
-        if tab.search.is_some() {
+        if tab.search.is_some() || tab.shows_drives() {
             return;
         }
         tab.wanted = wanted;
@@ -318,7 +342,6 @@ impl App {
     fn refresh(&mut self) {
         self.icons.forget_files();
         self.refresh_and_select(Vec::new());
-        places::load_drives(self.post.clone());
         self.redraw_all();
     }
 
@@ -391,13 +414,19 @@ impl App {
 
     /// Looks in everything below the folder.
     fn search(&mut self) {
-        if self.tab().query.trim().is_empty() {
+        let roots = match self.tab().place() {
+            Place::Folder => vec![self.tab().path.clone()],
+            Place::Computer => places::searchable(&self.drives),
+            // Nothing is below it.
+            Place::RecycleBin => return,
+        };
+        if self.tab().query.trim().is_empty() || roots.is_empty() {
             return;
         }
         self.turn += 1;
         let (turn, post) = (self.turn, self.post.clone());
         let tab = self.tab_mut();
-        let search = Search::start(tab.path.clone(), &tab.query, turn, post);
+        let search = Search::start(roots, &tab.query, turn, post);
         tab.turn = turn;
         tab.start_search(search);
         self.redraw_all();
@@ -425,6 +454,12 @@ impl App {
     /// Opens what is selected: a folder here, everything else in its program.
     fn open(&mut self) {
         let tab = self.tab();
+        if tab.shows_bin() {
+            if tab.view.count() > 0 {
+                self.say(t(Key::RestoreFirst).into());
+            }
+            return;
+        }
         let (folders, files): (Vec<_>, Vec<_>) = tab
             .view
             .selection()
@@ -458,7 +493,7 @@ impl App {
 
     fn copy(&mut self, cut: bool) {
         let paths = self.tab().selection();
-        if paths.is_empty() {
+        if paths.is_empty() || !self.tab().has_files() {
             return;
         }
         match clipboard::set_files(self.window, &paths, cut) {
@@ -485,7 +520,9 @@ impl App {
     }
 
     fn paste(&mut self) {
-        let to = self.tab().path.clone();
+        let Some(to) = self.tab().target().map(PathBuf::from) else {
+            return;
+        };
         match clipboard::files(self.window) {
             Some((from, true)) => {
                 clipboard::clear(self.window);
@@ -498,13 +535,30 @@ impl App {
     }
 
     fn delete(&mut self, forever: bool) {
-        let paths = self.tab().selection();
-        if !paths.is_empty() {
+        let tab = self.tab();
+        let paths = tab.selection();
+        if paths.is_empty() {
+            return;
+        }
+        if tab.shows_bin() {
+            let names = tab.origins();
+            self.later.push(Later::Purge(paths, names));
+        } else if tab.has_files() {
             self.start(if forever {
                 Job::Delete(paths)
             } else {
                 Job::Recycle(paths)
             });
+        }
+    }
+
+    /// Puts back what is selected in the recycle bin.
+    fn restore(&mut self) {
+        let tab = self.tab();
+        let both = tab.origins().into_iter().zip(tab.selection());
+        let files: Vec<_> = both.map(|(from, place)| Deleted { from, place }).collect();
+        if tab.shows_bin() && !files.is_empty() {
+            self.start(Job::Restore(files));
         }
     }
 
@@ -516,20 +570,22 @@ impl App {
     }
 
     fn new_folder(&mut self) {
-        let path = ops::free_name(&self.tab().path, t(Key::NewFolder));
-        self.start(Job::NewFolder { path });
+        if let Some(folder) = self.tab().target() {
+            let path = ops::free_name(folder, t(Key::NewFolder));
+            self.start(Job::NewFolder { path });
+        }
     }
 
     fn copy_paths(&mut self, paths: &[PathBuf]) {
         let lines: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
-        if clipboard::set_text(self.window, &lines.join("\r\n")).is_ok() {
+        if !lines.is_empty() && clipboard::set_text(self.window, &lines.join("\r\n")).is_ok() {
             self.say(t(Key::PathCopied).into());
         }
     }
 
     fn rename(&mut self) {
         let tab = self.tab();
-        let Some(focus) = tab.view.focus else {
+        let Some(focus) = tab.view.focus.filter(|_| tab.has_files()) else {
             return;
         };
         let index = tab.view.entry(focus);
@@ -565,9 +621,9 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let here = self.tab().path.clone();
+        let here = self.tab().target().map(PathBuf::from).unwrap_or_default();
         let path = crate::clean(&here, &crate::expand(text));
-        if shell::is_folder(&path) {
+        if Place::of(&path) != Place::Folder || shell::is_folder(&path) {
             self.go(path);
         } else if path.exists() {
             self.reveal_file(path);
@@ -627,6 +683,7 @@ impl App {
             Event::Drives(drives) => {
                 if drives != self.drives {
                     self.drives = drives;
+                    self.show_drives();
                     self.redraw(self.layout.side);
                     self.redraw(self.layout.status);
                 }
@@ -713,7 +770,6 @@ impl App {
         let new: Vec<PathBuf> = outcome.new.into_iter().filter(here).collect();
         self.unnamed = new.first().filter(|_| outcome.rename).cloned();
         self.refresh_and_select(new);
-        places::load_drives(self.post.clone());
         self.job_done();
     }
 
@@ -729,7 +785,11 @@ impl App {
     /// Where files would go that are dropped at this point.
     pub fn drag_over(&mut self, x: i32, y: i32) -> Option<drag::Place> {
         let hit = self.hit(x, y);
-        let folder = |path: &Path| Some(drag::Place::Folder(path.to_path_buf()));
+        let folder = |path: &Path| match Place::of(path) {
+            Place::Folder => Some(drag::Place::Folder(path.to_path_buf())),
+            Place::RecycleBin => Some(drag::Place::RecycleBin),
+            Place::Computer => None,
+        };
         let tab = self.tab();
         let inside = |hit| {
             let results = tab.search.is_some();
@@ -738,7 +798,7 @@ impl App {
         let (mark, place) = match hit {
             Some(Hit::Item(position)) => {
                 let index = tab.view.entry(position);
-                if tab.listing.entries[index].is_folder() {
+                if tab.listing.entries[index].is_folder() && !tab.shows_bin() {
                     (hit, folder(&tab.listing.path(index)))
                 } else {
                     inside(None)

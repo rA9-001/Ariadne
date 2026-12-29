@@ -327,15 +327,6 @@ impl Target {
     }
 }
 
-pub fn open_recycle_bin() {
-    // The recycle bin is not a folder on a disk. The Windows Explorer shows it.
-    let _ = run(
-        &HSTRING::from("explorer.exe"),
-        Some("shell:RecycleBinFolder"),
-        None,
-    );
-}
-
 /// Windows asks first.
 pub fn empty_recycle_bin(window: HWND) {
     let _ = unsafe { SHEmptyRecycleBinW(Some(window), None, 0) };

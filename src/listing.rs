@@ -234,6 +234,10 @@ impl Paths {
         self.ends.len()
     }
 
+    fn iter(&self) -> impl Iterator<Item = &Path> {
+        (0..self.len()).map(|i| self.get(i))
+    }
+
     pub fn get(&self, index: usize) -> &Path {
         let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
         let bytes = &self.bytes[start as usize..self.ends[index] as usize];
@@ -245,6 +249,9 @@ impl Paths {
 #[derive(Clone, Default)]
 pub struct Listing {
     folders: Paths,
+    /// Where each folder's only entry really is, if that is not what its name says: a file in the
+    /// recycle bin, or a drive with a name of its own. Empty in every other listing.
+    places: Paths,
     names: Vec<u16>,
     pub entries: Vec<Entry>,
 }
@@ -293,6 +300,14 @@ impl Listing {
             modified: raw.modified,
         });
         self.names.extend_from_slice(raw.name);
+    }
+
+    /// Adds something that is called after `from`, but is at `place`. Either all entries of a
+    /// listing are added like this, or none.
+    pub fn push_placed(&mut self, place: &Path, from: &Path, raw: &Raw) {
+        self.folders.push(from);
+        self.places.push(place);
+        self.push(raw);
     }
 
     #[cfg(test)]
@@ -394,13 +409,29 @@ impl Listing {
         self.folders.get(entry.folder as usize)
     }
 
+    /// Where an entry is.
     pub fn path(&self, index: usize) -> PathBuf {
+        if self.places.len() == 0 {
+            self.origin(index)
+        } else {
+            self.places.get(self.entries[index].folder()).into()
+        }
+    }
+
+    /// Where an entry is according to its name. A file in the recycle bin was there.
+    pub fn origin(&self, index: usize) -> PathBuf {
         let entry = &self.entries[index];
         self.folder(entry)
             .join(OsString::from_wide(self.name(entry)))
     }
 
     pub fn find(&self, path: &Path) -> Option<usize> {
+        if let Some(place) = self.places.iter().position(|place| place == path) {
+            return self
+                .entries
+                .iter()
+                .position(|entry| entry.folder() == place);
+        }
         let (folder, name) = (path.parent()?, path.file_name()?);
         let name: Vec<u16> = name.encode_wide().collect();
         self.entries

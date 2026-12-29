@@ -11,9 +11,9 @@ use super::{
 use crate::{
     format,
     gfx::{Align, Canvas, Color, Font, Rect},
-    icons::Icons,
+    icons::{self, Icons},
     loc::{Key, t, tf},
-    places::Drive,
+    places::{COMPUTER, Drive, RECYCLE_BIN, parent},
     sort::Column,
 };
 use windows::Win32::{Graphics::Gdi::HDC, UI::WindowsAndMessaging::IsZoomed};
@@ -31,13 +31,25 @@ mod sign {
     pub const CHEVRON: u16 = 0xE76C;
     pub const SEARCH: u16 = 0xE721;
     pub const MORE: u16 = 0xE712;
+    pub const COMPUTER: u16 = 0xE977;
     pub const BIN: u16 = 0xE74D;
+    pub const UNDO: u16 = 0xE7A7;
     pub const DISK: u16 = 0xEDA2;
     pub const STICK: u16 = 0xE88E;
     pub const NETWORK: u16 = 0xE8CE;
     pub const DISC: u16 = 0xE958;
     pub const ASCENDING: u16 = 0xE70E;
     pub const DESCENDING: u16 = 0xE70D;
+}
+
+fn sign_of(drive: &Drive) -> u16 {
+    use windows::Win32::System::WindowsProgramming::*;
+    match drive.kind {
+        DRIVE_REMOVABLE => sign::STICK,
+        DRIVE_REMOTE => sign::NETWORK,
+        DRIVE_CDROM => sign::DISC,
+        _ => sign::DISK,
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -74,9 +86,13 @@ impl App {
             self.draw_side(c);
         }
         let l = &self.layout;
-        for area in [l.header, l.list, l.status] {
+        for area in [l.tools, l.header, l.list, l.status] {
             c.fill(area, theme.page);
         }
+        if c.sees(l.tools) {
+            self.draw_tools(c);
+        }
+        let l = &self.layout;
         if c.sees(l.header) {
             self.draw_header(c);
         }
@@ -163,7 +179,7 @@ impl App {
         for (hit, glyph, usable) in [
             (Hit::Back, sign::BACK, !tab.back.is_empty()),
             (Hit::Forward, sign::FORWARD, !tab.forward.is_empty()),
-            (Hit::Up, sign::UP, tab.path.parent().is_some()),
+            (Hit::Up, sign::UP, parent(&tab.path).is_some()),
             (Hit::Menu, sign::MORE, true),
         ] {
             let area = self.area(hit);
@@ -268,6 +284,7 @@ impl App {
         if !editing {
             let query = &self.tab().query;
             let (text, color) = match query.as_str() {
+                "" if self.tab().shows_bin() => (t(Key::FilterHint), theme.faint),
                 "" => (t(Key::SearchHint), theme.faint),
                 query => (query, theme.text),
             };
@@ -277,34 +294,40 @@ impl App {
     }
 
     fn draw_side(&self, c: &mut Canvas) {
+        let computer = t(Key::Computer);
+        self.draw_place(c, Hit::Computer, sign::COMPUTER, computer, COMPUTER);
         for (i, known) in self.known.iter().enumerate() {
             self.draw_place(c, Hit::Known(i), known.glyph, t(known.name), &known.path);
         }
         for (i, drive) in self.drives.iter().enumerate() {
-            use windows::Win32::System::WindowsProgramming::*;
-            let glyph = match drive.kind {
-                DRIVE_REMOVABLE => sign::STICK,
-                DRIVE_REMOTE => sign::NETWORK,
-                DRIVE_CDROM => sign::DISC,
-                _ => sign::DISK,
-            };
-            self.draw_place(c, Hit::Drive(i), glyph, &drive.title(), &drive.root);
-            self.draw_space(c, self.area(Hit::Drive(i)), drive);
+            let (title, glyph) = (drive.title(), sign_of(drive));
+            self.draw_place(c, Hit::Drive(i), glyph, &title, &drive.root);
+            let area = self.area(Hit::Drive(i));
+            if !area.is_empty() {
+                // A thin line below the name shows how full it is.
+                let (left, right) = (area.l + self.px(34), area.r - self.px(10));
+                let track = Rect::sized(left, area.b - self.px(5), right - left, self.px(2));
+                self.draw_space(c, track, drive, self.theme.faint);
+            }
         }
-        let area = self.area(Hit::RecycleBin);
-        if !area.is_empty() {
-            let nowhere = std::path::Path::new("");
-            self.draw_place(c, Hit::RecycleBin, sign::BIN, t(Key::RecycleBin), nowhere);
-        }
+        let bin = t(Key::RecycleBin);
+        self.draw_place(c, Hit::RecycleBin, sign::BIN, bin, RECYCLE_BIN);
     }
 
-    fn draw_place(&self, c: &mut Canvas, hit: Hit, glyph: u16, name: &str, path: &std::path::Path) {
+    fn draw_place(
+        &self,
+        c: &mut Canvas,
+        hit: Hit,
+        glyph: u16,
+        name: &str,
+        path: impl AsRef<std::path::Path>,
+    ) {
         let theme = self.theme;
         let mut area = self.area(hit);
-        if !c.sees(area) {
+        if area.is_empty() || !c.sees(area) {
             return;
         }
-        let here = self.tab().path == path;
+        let here = self.tab().path == path.as_ref();
         if self.drop == Some(hit) || here {
             c.round(area.inset(0, self.px(1)), self.px(5), theme.selected);
         } else {
@@ -317,27 +340,113 @@ impl App {
         c.text(Font::Body, &wide(name), area, theme.text, Align::Left);
     }
 
-    /// A thin line below the name of a drive shows how full it is.
-    fn draw_space(&self, c: &mut Canvas, area: Rect, drive: &Drive) {
-        if drive.total == 0 || area.is_empty() {
+    /// How full a drive is.
+    fn draw_space(&self, c: &mut Canvas, track: Rect, drive: &Drive, color: Color) {
+        if drive.total == 0 {
             return;
         }
-        let (left, right) = (area.l + self.px(34), area.r - self.px(10));
-        let track = Rect::sized(left, area.b - self.px(5), right - left, self.px(2));
-        c.fill(track, self.theme.line);
         let used = drive.used();
         let full = Rect {
             r: track.l + (track.w() as f32 * used) as i32,
             ..track
         };
-        c.fill(
-            full,
-            if used > 0.9 {
-                self.theme.warning
-            } else {
-                self.theme.faint
-            },
+        let nearly = used > 0.9;
+        let color = if nearly { self.theme.warning } else { color };
+        c.round(track, track.h() / 2, self.theme.line);
+        c.within(full, |c| c.round(track, track.h() / 2, color));
+    }
+
+    fn draw_tools(&self, c: &mut Canvas) {
+        let theme = self.theme;
+        let view = &self.tab().view;
+        for (hit, glyph, name, usable) in [
+            (Hit::Restore, sign::UNDO, Key::Restore, view.count() > 0),
+            (Hit::EmptyBin, sign::BIN, Key::EmptyBin, view.len() > 0),
+        ] {
+            let mut area = self.area(hit);
+            let hot = usable && self.is_hot(hit);
+            c.round(area, self.px(5), if hot { theme.line } else { theme.field });
+            let color = if usable { theme.text } else { theme.faint };
+            c.glyph(Font::Icon, glyph, area.cut_left(self.px(34)), color);
+            c.text(Font::Body, &wide(t(name)), area, color, Align::Left);
+        }
+    }
+
+    fn draw_drive(&mut self, c: &mut Canvas, position: usize) {
+        let theme = self.theme;
+        let tile = self.line(position);
+        let hit = Hit::Item(position);
+        let (hot, dropping) = (self.is_hot(hit), self.drop == Some(hit));
+        let tab = &self.tabs[self.active];
+        let root = tab.listing.path(tab.view.entry(position));
+        let Some(drive) = self.drives.iter().find(|drive| drive.root == root) else {
+            return;
+        };
+        let (back, corner) = (tile.inset(self.px(5), self.px(3)), self.px(6));
+        let selected = tab.view.is_selected(position);
+        self.draw_mark(c, back, corner, selected, hot, dropping);
+        if tab.view.focus == Some(position) && self.focused {
+            c.outline(back, corner, 1, theme.faint);
+        }
+
+        let mut area = back.inset(self.px(12), self.px(9));
+        let size = self.px(16) * 2;
+        let picture = area.cut_left(size).middle(size, size);
+        area.cut_left(self.px(12));
+        let key = icons::Key::Drive(root);
+        if let Some(image) = self.icons.image(&key) {
+            c.image(image, picture.l, picture.t, 255);
+        } else if self.icons.kind(&key).is_some() {
+            // Windows was asked, and has none.
+            c.glyph(Font::Icon, sign_of(drive), picture, theme.dim);
+        }
+        let name = area.cut_top(self.px(22));
+        c.text(
+            Font::Body,
+            &wide(&drive.title()),
+            name,
+            theme.text,
+            Align::Left,
         );
+        if drive.total == 0 {
+            return;
+        }
+        area.cut_top(self.px(4));
+        self.draw_space(c, area.cut_top(self.px(8)), drive, theme.dim);
+        let size = format::size;
+        let used = tf(
+            Key::Used,
+            &[&size(drive.total - drive.free), &size(drive.total)],
+        );
+        let free = tf(Key::Free, &[&size(drive.free)]);
+        area.cut_top(self.px(2));
+        let end = c.text(Font::Small, &wide(&used), area, theme.dim, Align::Left);
+        area.l = end + self.px(8);
+        c.text(Font::Small, &wide(&free), area, theme.dim, Align::Right);
+    }
+
+    /// What is behind an entry of the list.
+    fn draw_mark(
+        &self,
+        c: &mut Canvas,
+        area: Rect,
+        corner: i32,
+        selected: bool,
+        hot: bool,
+        dropping: bool,
+    ) {
+        let theme = self.theme;
+        if selected || dropping {
+            let strong = self.focused || dropping;
+            let color = if strong {
+                theme.selected
+            } else {
+                theme.resting
+            };
+            c.round(area, corner, color);
+        } else if hot {
+            c.round(area, corner, theme.hover);
+        }
     }
 
     fn draw_header(&self, c: &mut Canvas) {
@@ -350,7 +459,8 @@ impl App {
             },
             theme.line,
         );
-        let sort = self.tab().sort;
+        let sort = self.tab().sort();
+        let folder = self.tab().search.is_some() || self.tab().shows_bin();
         for (column, area) in self.layout.columns {
             if area.is_empty() {
                 continue;
@@ -365,11 +475,11 @@ impl App {
                     theme.hover,
                 );
             }
-            let searching = self.tab().search.is_some();
             let name = t(match column {
                 Column::Name => Key::ColumnName,
+                Column::Modified if self.tab().shows_bin() => Key::ColumnDeleted,
                 Column::Modified => Key::ColumnModified,
-                Column::Kind if searching => Key::ColumnFolder,
+                Column::Kind if folder => Key::ColumnFolder,
                 Column::Kind => Key::ColumnKind,
                 Column::Size => Key::ColumnSize,
             });
@@ -404,13 +514,20 @@ impl App {
         let theme = self.theme;
         let list = self.layout.list;
         let row = self.row();
-        let count = self.tab().view.len();
-        let first = self.tab().view.top / row;
-        let last = (first + list.h() / row + 2).min(count as i32);
+        let view = &self.tab().view;
+        let (count, across) = (view.len(), view.across.max(1));
+        let first = view.top / row;
+        let lines = first as usize..(first + list.h() / row + 2) as usize;
+        let drives = self.tab().shows_drives();
         let mut date = Vec::new();
-        for position in first..last {
-            if c.sees(self.line(position as usize)) {
-                self.draw_line(c, position as usize, &mut date);
+        for position in lines.start * across..(lines.end * across).min(count) {
+            if !c.sees(self.line(position)) {
+                continue;
+            }
+            if drives {
+                self.draw_drive(c, position);
+            } else {
+                self.draw_line(c, position, &mut date);
             }
         }
         if count == 0 && !self.tab().loading {
@@ -448,23 +565,15 @@ impl App {
         let focused = self.focused;
         let renaming = self.renaming() == Some(position);
         let cut = self.is_cut(position);
+        let back = line.inset(self.dpi as i32 * 4 / 96, 1);
+        let selected = self.tab().view.is_selected(position);
+        self.draw_mark(c, back, corner, selected, hot, dropping);
 
         // From here on, the parts of the window are needed one by one.
         let icons = &mut self.icons;
         let tab = &self.tabs[self.active];
         let index = tab.view.entry(position);
         let entry = &tab.listing.entries[index];
-        let back = line.inset(self.dpi as i32 * 4 / 96, 1);
-        if tab.view.is_selected(position) || dropping {
-            let color = if focused || dropping {
-                theme.selected
-            } else {
-                theme.resting
-            };
-            c.round(back, corner, color);
-        } else if hot {
-            c.round(back, corner, theme.hover);
-        }
         if tab.view.focus == Some(position) && focused {
             c.outline(back, corner, 1, theme.faint);
         }
@@ -498,14 +607,15 @@ impl App {
             format::date(entry.modified, date);
             small(c, date, cell(1), Align::Left);
         }
-        if tab.search.is_some() {
+        if tab.search.is_some() || tab.shows_bin() {
             let folder = tab.listing.folder(entry);
             let below = folder.strip_prefix(&tab.path).unwrap_or(folder);
             small(c, &wide(&below.to_string_lossy()), cell(2), Align::Left);
         } else if let Some(kind) = icons.kind(&key) {
             small(c, kind, cell(2), Align::Left);
         }
-        if !entry.is_folder() {
+        // Of a deleted folder, it is known how much is in it.
+        if !entry.is_folder() || tab.shows_bin() {
             small(c, &wide(&format::size(entry.size)), cell(3), Align::Right);
         }
     }
@@ -516,6 +626,7 @@ impl App {
             Some(error) => error.as_str(),
             None if tab.is_searching() => return,
             None if tab.search.is_some() || !tab.query.is_empty() => t(Key::NoMatches),
+            None if tab.shows_bin() => t(Key::BinIsEmpty),
             None => t(Key::Empty),
         };
         let mut area = self.layout.list.inset(self.px(20), 0);
@@ -576,8 +687,17 @@ impl App {
                 tf(Key::Searching, &[&format::count(folders as usize), &all])
             }
             Some(_) => tf(Key::Found, &[&all]),
-            None if tab.view.len() == 1 => t(Key::OneItem).into(),
-            None => tf(Key::Items, &[&all]),
+            None => {
+                let mut text = match tab.view.len() {
+                    1 => t(Key::OneItem).into(),
+                    _ => tf(Key::Items, &[&all]),
+                };
+                if tab.shows_bin() && tab.view.len() > 0 {
+                    let bytes = tab.listing.entries.iter().map(|entry| entry.size).sum();
+                    text += &format!("  ·  {}", format::size(bytes));
+                }
+                text
+            }
         }
     }
 }
