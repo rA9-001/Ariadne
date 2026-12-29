@@ -166,8 +166,31 @@ size and when it was deleted. Ariadne reads these directly. A note never changes
 read only once: with 10,000 files the first time takes 158 ms, and looking again after a change
 23 ms.
 
-Restoring and deleting is done by `IFileOperation` like everything else. The note goes with the
-file, also when `Ctrl+Z` brings it back. Emptying is left to Windows, which asks first.
+Restoring is done by `IFileOperation` like everything else. The note goes with the file, also when
+`Ctrl+Z` brings it back.
+
+Emptying is not, because Windows takes about 2 ms for each file. Ariadne asks once and then deletes
+the files directly, from eight threads:
+
+| Files in the recycle bin | The list is empty | They are gone from the drive |
+| --- | --- | --- |
+| 10 | 2 ms | 3 ms |
+| 100 | 3 ms | 20 ms |
+| 1,000 | 3 ms | 0.14 s |
+| 10,000 | 3 ms | 1.1 s |
+
+The list does not wait for the drive. If the window is closed in the meantime, the process ends
+when everything is deleted.
+
+NTFS lets several threads open files at the same time, but takes their names out of a folder one
+after the other. That is the limit: more threads, another order or calling the kernel directly make
+no difference. Renaming the whole folder and deleting it later would take 2 ms in total, but it is
+the folder Windows itself is watching, so it stays where it is.
+
+Links are deleted, and not what they lead to. The note of a file goes after the file, so if the PC
+is turned off halfway, the rest is still in the recycle bin. What cannot be deleted like this is
+left for Windows, which says which program uses it or asks for administrator rights. Deleting only
+some of the files in there works the same way.
 
 ## Taking over from the Windows Explorer
 

@@ -10,6 +10,7 @@ use crate::{
     listing::long,
     query::lower,
     recycle,
+    wipe::wipe,
 };
 use std::{
     cell::RefCell,
@@ -57,6 +58,8 @@ pub enum Job {
     Delete(Vec<PathBuf>),
     /// Out of the recycle bin, and gone. Nobody asks any more.
     Purge(Vec<PathBuf>),
+    /// The same with everything in it.
+    Empty,
     /// Out of the recycle bin, each to where it was.
     Restore(Vec<Deleted>),
     Rename {
@@ -84,6 +87,8 @@ pub struct Outcome {
     /// The new folder wants a name.
     pub rename: bool,
     pub error: Option<String>,
+    /// What is gone from the recycle bin for good, if that was the job.
+    pub purged: Option<HashSet<PathBuf>>,
 }
 
 pub fn start(job: Job, post: Post) {
@@ -107,12 +112,16 @@ pub fn run(job: Job) -> Outcome {
             steps,
             new,
             rename,
-            error: None,
+            ..Default::default()
         };
     }
+    let job = match job {
+        Job::Purge(places) => return purge(places),
+        Job::Empty => return purge(recycle::Bin::new().places()),
+        job => job,
+    };
     // What may be gone from the recycle bin afterwards.
     let left: Vec<PathBuf> = match &job {
-        Job::Purge(places) => places.clone(),
         Job::Restore(files) => files.iter().map(|file| file.place.clone()).collect(),
         Job::Undo(steps) => {
             let places = steps.iter().filter_map(|step| match step {
@@ -136,19 +145,42 @@ pub fn run(job: Job) -> Outcome {
             }
         }
     }
-    let error = match result {
-        // The user changed their mind, and knows.
-        Err(e) if e.code() == E_ABORT || e.code() == CANCELLED => None,
-        Err(e) => Some(e.message()),
-        Ok(()) => None,
-    };
+    let error = result.err().and_then(explain);
     let steps = if undo { Vec::new() } else { done.steps };
     Outcome {
         steps,
         new: done.new,
         rename: rename && error.is_none(),
         error,
+        purged: None,
     }
+}
+
+fn purge(places: Vec<PathBuf>) -> Outcome {
+    let mut gone = wipe(places.clone());
+    let mut left: Vec<PathBuf> = places.into_iter().filter(|p| !gone.contains(p)).collect();
+    let mut error = None;
+    if !left.is_empty() {
+        // Windows can ask for administrator rights, and says which program uses a file.
+        let result = unsafe { perform(Job::Purge(left.clone()), Default::default()) };
+        error = result.err().and_then(explain);
+        recycle::left(left.iter().cloned());
+        left.retain(|place| std::fs::symlink_metadata(place).is_err());
+        gone.extend(left);
+    }
+    recycle::changed();
+    Outcome {
+        error,
+        purged: Some(gone),
+        ..Default::default()
+    }
+}
+
+/// What to tell the user about it.
+fn explain(error: windows::core::Error) -> Option<String> {
+    // They changed their mind, and know.
+    let known = error.code() == E_ABORT || error.code() == CANCELLED;
+    (!known).then(|| error.message())
 }
 
 /// `COPYENGINE_E_USER_CANCELLED`.
@@ -211,6 +243,8 @@ unsafe fn perform(job: Job, done: Rc<RefCell<Done>>) -> Result<()> {
                 let none = PCWSTR::null();
                 operation.NewItem(&parent, FILE_ATTRIBUTE_DIRECTORY.0, &name, none, None)?;
             }
+            // This one finds out first what there is.
+            Job::Empty => return Ok(()),
             Job::Undo(steps) => {
                 for step in steps.iter().rev() {
                     match step {

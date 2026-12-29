@@ -143,6 +143,9 @@ texts! {
     DeleteMany:
         "Delete {0} items permanently?\n\nThey cannot be restored after that.",
         "{0} Elemente endgültig löschen?\n\nSie lassen sich danach nicht wiederherstellen.";
+    DeleteAll:
+        "Delete everything in the recycle bin permanently?\n\nIt cannot be restored after that.",
+        "Alles im Papierkorb endgültig löschen?\n\nDas lässt sich danach nicht wiederherstellen.";
     RestoreFirst:
         "To open it, restore it first",
         "Zum Öffnen erst wiederherstellen";

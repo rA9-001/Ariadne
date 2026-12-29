@@ -3,7 +3,7 @@
 > *Ariadne* (Ἀριάδνη) — the princess of Crete who gave Theseus a thread before he went into the
 > labyrinth. He found his way back along it, and so could everybody after him.
 
-A file explorer for Windows that opens instantly. One 740 KB executable, no installer, no
+A file explorer for Windows that opens instantly. One 760 KB executable, no installer, no
 runtime, and nothing in it that you do not need every day.
 
 <img src="docs/ariadne.png" alt="The Ariadne window: tabs on top, the path underlined by a red thread, places and drives on the left, and a list of files" width="780">
@@ -47,6 +47,7 @@ only those are read again.
 
 The recycle bin opens in Ariadne, too, with what was deleted last on top. `Del` in there deletes for
 good, after a question. Whatever you restore goes back to where it was, even if that folder is gone.
+Emptying it takes 0.14 s for 1,000 files, and you do not have to wait for that.
 
 A right click opens the menu of Windows, with the entries of all your programs. Ariadne is in
 English or German, dark or light, like your Windows.

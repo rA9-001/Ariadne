@@ -5,6 +5,7 @@
 //! a hundred thousand files costs a hundred thousand small records and not as many strings.
 
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
     io,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -397,6 +398,15 @@ impl Listing {
             entry.length as usize
         } else {
             entry.extension as usize
+        }
+    }
+
+    /// Takes out what is at these places in the recycle bin.
+    pub fn leave_out(&mut self, places: &HashSet<PathBuf>) {
+        if !places.is_empty() && self.places.len() > 0 {
+            let all = &self.places;
+            self.entries
+                .retain(|entry| !places.contains(all.get(entry.folder())));
         }
     }
 

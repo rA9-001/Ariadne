@@ -15,6 +15,7 @@ use crate::{
     recycle,
     search::Search,
     sort::{self, Column, Sort},
+    wipe,
 };
 use std::{
     hint::black_box,
@@ -133,5 +134,42 @@ fn speed_of_the_recycle_bin() {
     let mut bin = bin();
     assert_eq!(bin.read().unwrap().entries.len() as u64, FILES);
     time("read again after a change", RUNS, || bin.read().unwrap());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// The same, for deleting everything in it for good. `ARIADNE_FOLDER` names a folder to do that
+/// in, because Windows is slower in some than in others.
+#[test]
+#[ignore = "measures, and does not test"]
+fn speed_of_emptying_the_recycle_bin() {
+    let base = std::env::var_os("ARIADNE_FOLDER").map_or_else(std::env::temp_dir, PathBuf::from);
+    let folder = base.join("ariadne-speed-empty");
+    let fill = |files: u64| {
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        for i in 0..files {
+            let from = format!(r"C:\some folder\{i}.txt");
+            recycle::tests::put(&folder, &format!("{i:06}.txt"), &from, i, i as i64, 2);
+        }
+        // New files are still being looked at by the virus scanner.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    };
+    println!();
+    for files in [10, 100, 1000, 10_000] {
+        let mut times: Vec<f64> = (0..3)
+            .map(|_| {
+                fill(files);
+                let started = Instant::now();
+                let places = recycle::Bin::of([folder.clone()].into_iter()).places();
+                assert_eq!(wipe::wipe(places).len() as u64, files);
+                started.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "  {files:6} deleted files are gone after {:8.1} ms",
+            times[1]
+        );
+    }
     std::fs::remove_dir_all(folder).unwrap();
 }

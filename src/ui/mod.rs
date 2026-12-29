@@ -48,6 +48,15 @@ use windows::{
     core::{HSTRING, PCWSTR, w},
 };
 
+/// What is being deleted from the recycle bin for good. Nobody has to watch that, so it is not
+/// shown any more.
+#[derive(Default)]
+struct Going {
+    jobs: usize,
+    all: bool,
+    places: HashSet<PathBuf>,
+}
+
 pub struct App {
     window: HWND,
     /// What the taskbar calls the window: the folder in front.
@@ -73,6 +82,7 @@ pub struct App {
     cut: (HashSet<PathBuf>, u32),
     /// Copying and the like that is still going on.
     jobs: usize,
+    going: Going,
     /// The window is closed, but the jobs have to be finished.
     closing: bool,
     /// The shell may just have made a new file here, which wants a name.
@@ -149,6 +159,7 @@ pub fn run(path: PathBuf, select: Option<PathBuf>, settings: Settings) {
         undo: Vec::new(),
         cut: Default::default(),
         jobs: 0,
+        going: Going::default(),
         closing: false,
         expecting: None,
         unnamed: None,
@@ -198,6 +209,21 @@ pub fn run(path: PathBuf, select: Option<PathBuf>, settings: Settings) {
         }
     }
     APP.take();
+}
+
+impl Going {
+    fn without(&mut self, mut listing: Listing) -> Listing {
+        if self.all {
+            return Listing::default();
+        }
+        let before = listing.entries.len();
+        listing.leave_out(&self.places);
+        if self.jobs == 0 && listing.entries.len() == before {
+            // This list is from afterwards. New files may get the same names.
+            self.places = HashSet::new();
+        }
+        listing
+    }
 }
 
 impl App {
@@ -442,6 +468,27 @@ impl App {
     pub fn start(&mut self, job: Job) {
         self.jobs += 1;
         ops::start(job, self.post.clone());
+    }
+
+    /// Deletes this from the recycle bin for good, or everything in it.
+    pub fn purge(&mut self, places: Option<Vec<PathBuf>>) {
+        self.going.jobs += 1;
+        match places {
+            Some(places) => {
+                self.going.places.extend(places.iter().cloned());
+                self.start(Job::Purge(places));
+            }
+            None => {
+                self.going.all = true;
+                self.start(Job::Empty);
+            }
+        }
+        for tab in self.tabs.iter_mut().filter(|tab| tab.shows_bin()) {
+            let listing = self.going.without(tab.listing.clone());
+            tab.fill(listing, self.settings.hidden);
+        }
+        self.hot = None;
+        self.redraw_all();
     }
 
     fn open_files(&mut self, paths: Vec<PathBuf>) {
@@ -706,7 +753,10 @@ impl App {
         }
         let new = std::mem::take(&mut tab.loading);
         match result {
-            Ok(listing) => {
+            Ok(mut listing) => {
+                if tab.shows_bin() {
+                    listing = self.going.without(listing);
+                }
                 let expecting = self.expecting.filter(|since| since.elapsed().as_secs() < 5);
                 if !new && expecting.is_some() {
                     let known: HashSet<&[u16]> = tab
@@ -764,6 +814,16 @@ impl App {
         }
         if let Some(error) = &outcome.error {
             self.say(tf(Key::Failed, &[error]));
+        }
+        if let Some(places) = outcome.purged {
+            self.going.jobs -= 1;
+            if self.going.jobs == 0 {
+                // A list from a moment ago may still arrive. What could not be deleted is shown.
+                self.going = Going {
+                    places,
+                    ..Default::default()
+                };
+            }
         }
         self.cut.0.clear();
         let here = |path: &PathBuf| path.parent() == Some(&self.tab().path);

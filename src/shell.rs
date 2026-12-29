@@ -327,11 +327,6 @@ impl Target {
     }
 }
 
-/// Windows asks first.
-pub fn empty_recycle_bin(window: HWND) {
-    let _ = unsafe { SHEmptyRecycleBinW(Some(window), None, 0) };
-}
-
 /// Whether a path leads to a folder. Asks the disk, or the network.
 pub fn is_folder(path: &Path) -> bool {
     let attributes = unsafe { GetFileAttributesW(&crate::listing::verbatim(path)) };

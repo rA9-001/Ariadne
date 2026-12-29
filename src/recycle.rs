@@ -9,13 +9,14 @@ use crate::{
     places,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs, io,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::OnceLock,
     thread,
+    time::{Duration, SystemTime},
 };
 use windows::{
     Win32::{
@@ -93,6 +94,34 @@ impl Bin {
         &self.folders
     }
 
+    /// Everything there is, also what nobody can restore because its note is missing, and notes
+    /// that nothing belongs to any more.
+    pub fn places(&mut self) -> Vec<PathBuf> {
+        let mut places = Vec::new();
+        for folder in &self.folders {
+            let (mut files, mut notes) = (HashSet::new(), Vec::new());
+            let each = |raw: &Raw| match raw.name {
+                [36, 82, id @ ..] => {
+                    files.insert(id.to_vec());
+                    places.push(folder.join(OsString::from_wide(raw.name)));
+                }
+                [36, 73, id @ ..] => notes.push((id.to_vec(), raw.modified)),
+                _ => {}
+            };
+            // What cannot be read cannot be deleted either.
+            let _ = open(folder).and_then(|handle| read(&handle, false, &mut self.buffer, each));
+            // Windows writes the note first, so a new one may still get its file.
+            let old = filetime(SystemTime::now() - Duration::from_secs(60));
+            for (id, written) in notes {
+                if written < old && !files.contains(&id) {
+                    let name = [&[36, 73], id.as_slice()].concat();
+                    places.push(folder.join(OsString::from_wide(&name)));
+                }
+            }
+        }
+        places
+    }
+
     /// Everything that can be restored. Each entry has the name it had, and its path is the one of
     /// the deleted file.
     pub fn read(&mut self) -> io::Result<Listing> {
@@ -165,7 +194,7 @@ fn notes(places: &[&PathBuf]) -> Vec<(PathBuf, Note)> {
 }
 
 /// The note that belongs to a deleted file, if it is one.
-fn note_of(place: &Path) -> Option<PathBuf> {
+pub fn note_of(place: &Path) -> Option<PathBuf> {
     let name = place.file_name()?.to_str()?;
     Some(place.with_file_name(format!("$I{}", name.strip_prefix("$R")?)))
 }
@@ -183,9 +212,19 @@ pub fn left(places: impl Iterator<Item = PathBuf>) {
         }
     }
     if any {
-        // The one on the desktop looks different when it is empty.
-        unsafe { SHUpdateRecycleBinIcon() };
+        changed();
     }
+}
+
+/// The one on the desktop looks different when it is empty.
+pub fn changed() {
+    unsafe { SHUpdateRecycleBinIcon() };
+}
+
+fn filetime(time: SystemTime) -> i64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    // From 1601 to 1970, in steps of 100 ns.
+    116_444_736_000_000_000 + (since.unwrap_or_default().as_nanos() / 100) as i64
 }
 
 fn folder(root: &Path) -> Option<PathBuf> {
@@ -284,6 +323,34 @@ pub mod tests {
         assert!(!folder.join("$IAAAAAA.txt").exists());
         assert!(folder.join("$IBBBBBB.txt").exists() && folder.join("desktop.ini").exists());
         assert_eq!(bin.read().unwrap().entries.len(), 1);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn emptying_takes_everything_but_what_arrives_just_now() {
+        let (folder, mut bin) = bin("places");
+        put(&folder, "AAAAAA.txt", r"C:\one\a.txt", 5, 10, 2);
+        fs::write(folder.join("$RBBBBBB"), "no note").unwrap();
+        fs::write(folder.join("$ICCCCCC"), "its file was gone long ago").unwrap();
+        fs::write(folder.join("$IDDDDDD"), "its file is not there yet").unwrap();
+        fs::write(folder.join("desktop.ini"), "").unwrap();
+        let old = fs::File::options()
+            .write(true)
+            .open(folder.join("$ICCCCCC"));
+        let time = SystemTime::now() - Duration::from_secs(100);
+        old.unwrap().set_modified(time).unwrap();
+        let mut places = bin.places();
+        places.sort();
+        let expected = ["$ICCCCCC", "$RAAAAAA.txt", "$RBBBBBB"].map(|name| folder.join(name));
+        assert_eq!(places, expected);
+        // What is being deleted is not shown any more, but everything else is.
+        put(&folder, "EEEEEE.txt", r"C:\one\e.txt", 5, 10, 2);
+        let mut listing = bin.read().unwrap();
+        listing.leave_out(&places.into_iter().collect());
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.origin(0), Path::new(r"C:\one\e.txt"));
+        assert_eq!(listing.path(0), folder.join("$REEEEEE.txt"));
+        assert_eq!(listing.find(&folder.join("$RAAAAAA.txt")), None);
         fs::remove_dir_all(folder).unwrap();
     }
 

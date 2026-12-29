@@ -25,6 +25,7 @@ mod takeover;
 mod theme;
 mod ui;
 mod walk;
+mod wipe;
 
 use std::{
     io,

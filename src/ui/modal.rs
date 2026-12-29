@@ -160,8 +160,16 @@ fn file_menu(window: HWND, at: POINT) -> windows::core::Result<()> {
 }
 
 fn empty_bin(window: HWND) {
-    shell::empty_recycle_bin(window);
-    with(|app| app.refresh());
+    if sure(window, Key::EmptyBin, t(Key::DeleteAll).into()) {
+        with(|app| app.purge(None));
+    }
+}
+
+/// Asks before something is gone for good.
+fn sure(window: HWND, title: Key, text: String) -> bool {
+    let (text, title) = (HSTRING::from(text), HSTRING::from(t(title)));
+    let style = MB_OKCANCEL | MB_ICONWARNING;
+    unsafe { MessageBoxW(Some(window), &text, &title, style) == IDOK }
 }
 
 fn deleted_menu(window: HWND, at: POINT) {
@@ -200,11 +208,8 @@ fn purge(window: HWND, places: Vec<PathBuf>, names: &[PathBuf]) {
         }
         _ => tf(Key::DeleteMany, &[&format::count(names.len())]),
     };
-    let title = HSTRING::from(t(Key::DeleteForever));
-    let style = MB_OKCANCEL | MB_ICONWARNING;
-    let answer = unsafe { MessageBoxW(Some(window), &HSTRING::from(text), &title, style) };
-    if answer == IDOK {
-        with(|app| app.start(Job::Purge(places)));
+    if sure(window, Key::DeleteForever, text) {
+        with(|app| app.purge(Some(places)));
     }
 }
 
