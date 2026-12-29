@@ -31,11 +31,15 @@ pub enum Hit {
     Menu,
     Computer,
     Known(usize),
+    /// A folder the user put into the sidebar.
+    Pin(usize),
     Drive(usize),
     RecycleBin,
     /// Puts back what is selected in the recycle bin.
     Restore,
     EmptyBin,
+    /// Unpacks the ZIP file on display.
+    Unpack,
     Column(Column),
     /// A line of the list, by its position.
     Item(usize),
@@ -57,7 +61,9 @@ pub struct Layout {
     pub title: Rect,
     pub bar: Rect,
     pub side: Rect,
-    /// What can be done with the recycle bin. Empty everywhere else.
+    /// How many lines of the sidebar have to be scrolled away to see its end.
+    pub side_last: usize,
+    /// What can be done with the recycle bin or a ZIP file. Empty everywhere else.
     pub tools: Rect,
     /// Empty above the drives, which have no columns.
     pub header: Rect,
@@ -69,7 +75,7 @@ pub struct Layout {
     /// Parts of the path at the front for which there is no room.
     pub hidden_crumbs: usize,
     /// Left and right edge of each column. Those without room are empty.
-    pub columns: [(Column, Rect); 4],
+    pub columns: [(Column, Rect); 5],
     /// Everything that can be clicked, except the lines of the list.
     pub spots: Vec<(Hit, Rect)>,
 }
@@ -120,7 +126,7 @@ impl App {
         }
         l.status = all.cut_bottom(self.px(STATUS));
         self.arrange_bar(&mut l);
-        if self.tab().shows_bin() {
+        if self.tab().shows_bin() || self.tab().shows_archive() {
             l.tools = all.cut_top(self.px(TOOLS));
             self.arrange_tools(&mut l);
         }
@@ -150,7 +156,10 @@ impl App {
         let Some(canvas) = &mut self.canvas else {
             return;
         };
-        for (hit, name) in [(Hit::Restore, Key::Restore), (Hit::EmptyBin, Key::EmptyBin)] {
+        let bin = [(Hit::Restore, Key::Restore), (Hit::EmptyBin, Key::EmptyBin)];
+        let archive = [(Hit::Unpack, Key::UnpackAll)];
+        let is_bin = self.tabs[self.active].shows_bin();
+        for &(hit, name) in if is_bin { &bin[..] } else { &archive } {
             let text: Vec<u16> = t(name).encode_utf16().collect();
             let width = canvas.measure(Font::Body, &text) + more;
             l.spots.push((hit, row.cut_left(width)));
@@ -216,7 +225,7 @@ impl App {
     fn arrange_crumbs(&mut self, l: &mut Layout) {
         let path = &self.tab().path;
         let mut parts = vec![path.clone()];
-        if self.tab().place() == Place::Folder {
+        if matches!(self.tab().place(), Place::Folder | Place::Archive) {
             while let Some(parent) = places::parent(&parts[parts.len() - 1]) {
                 parts.push(parent);
             }
@@ -269,20 +278,35 @@ impl App {
         l.crumbs = crumbs;
     }
 
-    fn arrange_side(&self, l: &mut Layout) {
-        let mut rows = l.side.inset(self.px(8), self.px(6));
-        let height = self.px(30);
-        let mut place = |hit, rows: &mut Rect| {
-            if rows.h() >= height {
-                l.spots.push((hit, rows.cut_top(height)));
-            }
+    fn arrange_side(&mut self, l: &mut Layout) {
+        let mut area = l.side.inset(self.px(8), self.px(6));
+        // Nothing stands for a gap.
+        let mut lines = vec![Some(Hit::Computer)];
+        lines.extend((0..self.known.len()).map(|i| Some(Hit::Known(i))));
+        if !self.settings.pins.is_empty() {
+            lines.push(None);
+            lines.extend((0..self.settings.pins.len()).map(|i| Some(Hit::Pin(i))));
+        }
+        lines.push(None);
+        lines.extend((0..self.drives.len()).map(|i| Some(Hit::Drive(i))));
+        lines.extend([None, Some(Hit::RecycleBin)]);
+        let height = |line: &Option<Hit>| self.px(if line.is_some() { 30 } else { 13 });
+        let mut left: i32 = lines.iter().map(height).sum();
+        let too_much = |line: &&Option<Hit>| {
+            let is_too_much = left > area.h();
+            left -= height(line);
+            is_too_much
         };
-        place(Hit::Computer, &mut rows);
-        (0..self.known.len()).for_each(|i| place(Hit::Known(i), &mut rows));
-        rows.cut_top(self.px(13));
-        (0..self.drives.len()).for_each(|i| place(Hit::Drive(i), &mut rows));
-        rows.cut_top(self.px(13));
-        place(Hit::RecycleBin, &mut rows);
+        l.side_last = lines.iter().take_while(too_much).count();
+        let top = self.side_top.min(l.side_last);
+        for line in &lines[top..] {
+            if area.h() < height(line) {
+                break;
+            }
+            let area = area.cut_top(height(line));
+            l.spots.extend(line.map(|hit| (hit, area)));
+        }
+        self.side_top = top;
     }
 
     fn arrange_columns(&self, l: &mut Layout) {
@@ -303,10 +327,17 @@ impl App {
         let tab = self.tab();
         let folder = tab.search.is_some() || tab.shows_bin();
         let kind = column(if folder { 260 } else { 150 }, 300);
+        let shown = self.settings.created && !folder && tab.target().is_some();
+        let created = if shown {
+            column(140, 340)
+        } else {
+            Rect::default()
+        };
         let modified = column(140, 200);
         l.columns = [
             (Column::Name, row),
             (Column::Modified, modified),
+            (Column::Created, created),
             (Column::Kind, kind),
             (Column::Size, size),
         ];

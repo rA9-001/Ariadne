@@ -8,6 +8,8 @@ license = "MIT"
 publish = false
 
 [dependencies]
+# Unpacks what is in ZIP files.
+miniz_oxide = { version = "0.9.1", default-features = false }
 windows-core = "0.62.2"
 
 [dependencies.windows]
@@ -42,6 +44,10 @@ features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# The tests also pack files.
+[dev-dependencies]
+miniz_oxide = "0.9.1"
 
 # Build-time only: embeds the icon, the manifest and the version.
 [build-dependencies]

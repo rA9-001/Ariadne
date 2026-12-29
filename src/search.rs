@@ -4,6 +4,7 @@
 //! in it is read completely, and is in it from then on.
 
 use crate::{
+    archive::{self, Archive},
     event::{Event, Post},
     index::{self, Index, Top, Volume, Writer},
     listing::{Listing, Raw},
@@ -97,6 +98,16 @@ impl Task {
     }
 
     fn run(&self) {
+        if let Some((file, inner)) = archive::split(&self.root) {
+            let archive = Archive::of(&file).ok();
+            let found = archive.map(|archive| archive.search(&inner, &self.query));
+            return self.post.send(Event::Found {
+                turn: self.turn,
+                batch: found.unwrap_or_default(),
+                done: true,
+                replace: false,
+            });
+        }
         // What an old index says is on display, and is being checked.
         let mut early = false;
         loop {

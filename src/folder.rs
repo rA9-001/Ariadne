@@ -4,6 +4,7 @@
 //! is missed, and while nothing changes it sleeps in Windows and costs nothing.
 
 use crate::{
+    archive::{self, Archive},
     event::{Event, Post},
     listing::{Listing, verbatim},
     places::{self, Place},
@@ -57,7 +58,16 @@ struct Signals {
 
 /// What is read.
 enum Source {
-    Folder(PathBuf),
+    Folder {
+        path: PathBuf,
+        created: bool,
+    },
+    /// A folder in a ZIP file, which is in the folder `around`.
+    Archive {
+        file: PathBuf,
+        inner: PathBuf,
+        around: PathBuf,
+    },
     /// Consists of several folders, one on each drive.
     Bin(Bin),
 }
@@ -65,7 +75,8 @@ enum Source {
 impl Source {
     fn read(&mut self) -> io::Result<Listing> {
         match self {
-            Self::Folder(path) => Listing::read(path),
+            Self::Folder { path, created } => Listing::read(path, *created),
+            Self::Archive { file, inner, .. } => Archive::of(file)?.list(inner),
             Self::Bin(bin) => bin.read(),
         }
     }
@@ -74,8 +85,10 @@ impl Source {
     fn watched(&self) -> &[PathBuf] {
         match self {
             // A watched drive cannot be ejected.
-            Self::Folder(path) if places::is_removable(path) => &[],
-            Self::Folder(path) => std::slice::from_ref(path),
+            Self::Folder { path, .. } if places::is_removable(path) => &[],
+            Self::Folder { path, .. } => std::slice::from_ref(path),
+            Self::Archive { around, .. } if places::is_removable(around) => &[],
+            Self::Archive { around, .. } => std::slice::from_ref(around),
             Self::Bin(bin) => bin.folders(),
         }
     }
@@ -85,8 +98,9 @@ impl Source {
 pub struct Folder(Arc<Signals>);
 
 impl Folder {
-    /// Everything it reports carries `turn`.
-    pub fn open(path: PathBuf, turn: u64, post: Post) -> Self {
+    /// Everything it reports carries `turn`. `created` says whether it matters when the files were
+    /// created.
+    pub fn open(path: PathBuf, created: bool, turn: u64, post: Post) -> Self {
         let signals = Arc::new(Signals {
             stop: Signal::new(),
             refresh: Signal::new(),
@@ -95,8 +109,15 @@ impl Folder {
         thread::spawn(move || {
             let source = if Place::of(&path) == Place::RecycleBin {
                 Source::Bin(Bin::new())
+            } else if let Some((file, inner)) = archive::split(&path) {
+                let around = file.parent().unwrap_or(&file).into();
+                Source::Archive {
+                    file,
+                    inner,
+                    around,
+                }
             } else {
-                Source::Folder(path)
+                Source::Folder { path, created }
             };
             follow(source, turn, &signals, &post)
         });
@@ -281,7 +302,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         let (post, events) = channel();
-        let folder = Folder::open(path.clone(), 7, Post(post));
+        let folder = Folder::open(path.clone(), false, 7, Post(post));
         assert!(names(&events).is_empty());
         fs::write(path.join("a"), "").unwrap();
         assert_eq!(names(&events), ["a"]);

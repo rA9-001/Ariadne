@@ -104,8 +104,9 @@ impl Icons {
         }
     }
 
-    /// The key under which the small icon of an entry is found.
-    pub fn key(listing: &Listing, index: usize) -> Key {
+    /// The key under which the small icon of an entry is found. Of something that is `packed`,
+    /// only the name says what it is.
+    pub fn key(listing: &Listing, index: usize, packed: bool) -> Key {
         let entry = &listing.entries[index];
         if entry.is_folder() {
             let own = entry.is_customised();
@@ -132,9 +133,10 @@ impl Icons {
             "cpl",
             "appref-ms",
         ];
-        if OWN
-            .iter()
-            .any(|own| own.encode_utf16().eq(extension.iter().copied()))
+        if !packed
+            && OWN
+                .iter()
+                .any(|own| own.encode_utf16().eq(extension.iter().copied()))
         {
             Key::File(listing.path(index))
         } else {

@@ -6,10 +6,11 @@
 //! what undo goes by.
 
 use crate::{
+    archive,
     event::{Event, Post},
-    listing::long,
+    listing::{long, verbatim},
     query::lower,
-    recycle,
+    recycle, unpack,
     wipe::wipe,
 };
 use std::{
@@ -19,12 +20,11 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     thread,
 };
 use windows::{
-    Win32::{
-        Foundation::*, Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY, System::Com::*, UI::Shell::*,
-    },
+    Win32::{Foundation::*, Storage::FileSystem::*, System::Com::*, UI::Shell::*},
     core::{HRESULT, HSTRING, PCWSTR, Ref, Result},
 };
 use windows_core::implement;
@@ -66,10 +66,47 @@ pub enum Job {
         path: PathBuf,
         name: String,
     },
+    /// All of these get the same name, and a number behind it.
+    Number(Arc<[Numbered]>, Name),
     NewFolder {
         path: PathBuf,
     },
+    /// Everything in a ZIP file, into a new folder next to it.
+    Unpack(PathBuf),
+    /// Each of these to a new path. Nobody else has seen those yet.
+    CopyAs(Vec<(PathBuf, PathBuf)>),
     Undo(Vec<Step>),
+    /// Undoes what an undo did.
+    Redo(Vec<Step>),
+}
+
+/// One of several files that get a new name together.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Numbered {
+    pub path: PathBuf,
+    /// The extension with its dot. Folders have none.
+    pub ending: OsString,
+}
+
+/// What several files are to be called.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Name {
+    pub stem: String,
+    /// Only if it is meant for all of them. Otherwise each keeps its own.
+    pub ending: Option<String>,
+}
+
+impl Name {
+    /// What somebody made of the name of one file, which had this `ending`.
+    pub fn new(text: &str, ending: &str) -> Self {
+        let own = text.strip_suffix(ending).filter(|stem| !stem.is_empty());
+        let dot = text.rfind('.').filter(|&at| at > 0 && own.is_none());
+        let (stem, ending) = dot.map_or((own.unwrap_or(text), None), |at| {
+            (&text[..at], Some(text[at..].to_owned()))
+        });
+        let stem = stem.trim_end().to_owned();
+        Self { stem, ending }
+    }
 }
 
 /// A file in the recycle bin.
@@ -78,10 +115,21 @@ pub struct Deleted {
     pub place: PathBuf,
 }
 
+/// What the steps of a job are good for.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum History {
+    /// They can be undone, and what was undone before cannot be done again.
+    #[default]
+    New,
+    Undone,
+    Redone,
+}
+
 #[derive(Default)]
 pub struct Outcome {
-    /// Empty after an undo: it cannot be undone itself.
+    /// Undoing these goes back to how it was. After an undo, that means to do it again.
     pub steps: Vec<Step>,
+    pub history: History,
     /// What is new in the folder and gets selected.
     pub new: Vec<PathBuf>,
     /// The new folder wants a name.
@@ -89,6 +137,8 @@ pub struct Outcome {
     pub error: Option<String>,
     /// What is gone from the recycle bin for good, if that was the job.
     pub purged: Option<HashSet<PathBuf>>,
+    /// The ZIP file, if the job was to unpack all of it.
+    pub archive: Option<PathBuf>,
 }
 
 pub fn start(job: Job, post: Post) {
@@ -99,10 +149,19 @@ pub fn start(job: Job, post: Post) {
 }
 
 pub fn run(job: Job) -> Outcome {
-    let (rename, undo) = (
-        matches!(job, Job::NewFolder { .. }),
-        matches!(job, Job::Undo(_)),
-    );
+    let history = match &job {
+        Job::Undo(_) => History::Undone,
+        Job::Redo(_) => History::Redone,
+        _ => History::New,
+    };
+    Outcome {
+        history,
+        ..work(job)
+    }
+}
+
+fn work(job: Job) -> Outcome {
+    let rename = matches!(job, Job::NewFolder { .. });
     // A folder nobody has to give permission for is made without the detour.
     if let Job::NewFolder { path } = &job
         && std::fs::create_dir(path).is_ok()
@@ -118,12 +177,31 @@ pub fn run(job: Job) -> Outcome {
     let job = match job {
         Job::Purge(places) => return purge(places),
         Job::Empty => return purge(recycle::Bin::new().places()),
+        Job::Number(files, name) => return give_names(numbered(&files, &name)),
+        Job::Unpack(file) => return unpack::all(&file),
+        Job::Copy { from, to } => match archive::packed(&from) {
+            Some(Ok((archive, numbers))) => return unpack::some(&archive, &numbers, &to),
+            Some(Err(error)) => {
+                return Outcome {
+                    error: Some(crate::explain(&error)),
+                    ..Default::default()
+                };
+            }
+            None => Job::Copy { from, to },
+        },
+        Job::Undo(steps) | Job::Redo(steps) if are_names(&steps) => {
+            let back = steps.into_iter().filter_map(|step| match step {
+                Step::Moved { from, to } => Some((to, from)),
+                _ => None,
+            });
+            return give_names(back.collect());
+        }
         job => job,
     };
     // What may be gone from the recycle bin afterwards.
     let left: Vec<PathBuf> = match &job {
         Job::Restore(files) => files.iter().map(|file| file.place.clone()).collect(),
-        Job::Undo(steps) => {
+        Job::Undo(steps) | Job::Redo(steps) => {
             let places = steps.iter().filter_map(|step| match step {
                 Step::Recycled { place, .. } => Some(place.clone()),
                 _ => None,
@@ -132,27 +210,108 @@ pub fn run(job: Job) -> Outcome {
         }
         _ => Vec::new(),
     };
-    let restore = matches!(job, Job::Restore(_));
-    let done = Rc::new(RefCell::new(Done::default()));
-    let result = unsafe { perform(job, done.clone()) };
-    let mut done = done.take();
-    recycle::left(left.into_iter());
-    if restore {
+    let mut outcome = perform_all(job);
+    let places: HashSet<_> = left.iter().map(|place| identity(place)).collect();
+    for step in &mut outcome.steps {
         // Undoing that means to delete it again, and not to put it where it was in the bin.
-        for step in &mut done.steps {
-            if let Step::Moved { to, .. } = step {
-                *step = Step::Created(std::mem::take(to));
-            }
+        if let Step::Moved { from, to } = step
+            && places.contains(&identity(from))
+        {
+            *step = Step::Created(std::mem::take(to));
         }
     }
-    let error = result.err().and_then(explain);
-    let steps = if undo { Vec::new() } else { done.steps };
+    recycle::left(left.into_iter());
+    outcome.rename = rename && outcome.error.is_none();
+    outcome
+}
+
+/// Leaves a job to Windows, which can ask for administrator rights and says which program uses a
+/// file.
+pub fn perform_all(job: Job) -> Outcome {
+    let done = Rc::new(RefCell::new(Done::default()));
+    let error = unsafe { perform(job, done.clone()) }.err();
+    let done = done.take();
     Outcome {
-        steps,
+        steps: done.steps,
         new: done.new,
-        rename: rename && error.is_none(),
+        error: error.and_then(explain),
+        ..Default::default()
+    }
+}
+
+/// Whether nothing but the names of several files was changed.
+fn are_names(steps: &[Step]) -> bool {
+    let is_name =
+        |step: &Step| matches!(step, Step::Moved { from, to } if from.parent() == to.parent());
+    steps.len() > 1 && steps.iter().all(is_name)
+}
+
+/// The old and the new name of each file. Numbers that are taken by other files are left out.
+fn numbered(files: &[Numbered], name: &Name) -> Vec<(PathBuf, PathBuf)> {
+    let own: HashSet<_> = files.iter().map(|file| identity(&file.path)).collect();
+    let mut numbers = 1..;
+    let mut next = |file: &Numbered| {
+        let names = numbers.by_ref().map(|number: usize| {
+            let mut full = OsString::from(format!("{} ({number})", name.stem));
+            match &name.ending {
+                Some(ending) => full.push(ending),
+                None => full.push(&file.ending),
+            }
+            file.path.with_file_name(full)
+        });
+        let is_free = |path: &PathBuf| {
+            own.contains(&identity(path)) || std::fs::symlink_metadata(path).is_err()
+        };
+        let free = { names }.find(is_free).unwrap();
+        (file.path.clone(), free)
+    };
+    files.iter().map(&mut next).collect()
+}
+
+/// Moves a file within its drive. Never replaces another one.
+fn put(from: &Path, to: &Path) -> bool {
+    unsafe { MoveFileExW(&verbatim(from), &verbatim(to), MOVE_FILE_FLAGS(0)) }.is_ok()
+}
+
+/// Gives files new names in the folders they are in. The new name of one can be the old name of
+/// another.
+fn give_names(names: Vec<(PathBuf, PathBuf)>) -> Outcome {
+    let new: HashSet<_> = names.iter().map(|(_, to)| identity(to)).collect();
+    // Whoever has a name that another one gets steps aside first.
+    let aside = |(i, (from, to)): (usize, &(PathBuf, PathBuf))| {
+        let own = identity(from);
+        let aside = from.with_file_name(format!("~ariadne {} {i}", std::process::id()));
+        let moved = own != identity(to) && new.contains(&own) && put(from, &aside);
+        if moved { aside } else { from.clone() }
+    };
+    let now: Vec<PathBuf> = names.iter().enumerate().map(aside).collect();
+    let mut done = Done::default();
+    let mut left = Vec::new();
+    for (now, (from, to)) in now.into_iter().zip(names) {
+        if now == to {
+            continue;
+        }
+        if put(&now, &to) {
+            done.new.push(to.clone());
+            done.steps.push(Step::Moved { from, to });
+        } else {
+            let back = now == from || put(&now, &from);
+            let now = if back { from } else { now };
+            left.push(Step::Moved { from: to, to: now });
+        }
+    }
+    let mut error = None;
+    if !left.is_empty() {
+        let rest = perform_all(Job::Undo(left));
+        error = rest.error;
+        done.steps.extend(rest.steps);
+        done.new.extend(rest.new);
+    }
+    Outcome {
+        steps: done.steps,
+        new: done.new,
         error,
-        purged: None,
+        ..Default::default()
     }
 }
 
@@ -161,9 +320,7 @@ fn purge(places: Vec<PathBuf>) -> Outcome {
     let mut left: Vec<PathBuf> = places.into_iter().filter(|p| !gone.contains(p)).collect();
     let mut error = None;
     if !left.is_empty() {
-        // Windows can ask for administrator rights, and says which program uses a file.
-        let result = unsafe { perform(Job::Purge(left.clone()), Default::default()) };
-        error = result.err().and_then(explain);
+        error = perform_all(Job::Purge(left.clone())).error;
         recycle::left(left.iter().cloned());
         left.retain(|place| std::fs::symlink_metadata(place).is_err());
         gone.extend(left);
@@ -243,9 +400,17 @@ unsafe fn perform(job: Job, done: Rc<RefCell<Done>>) -> Result<()> {
                 let none = PCWSTR::null();
                 operation.NewItem(&parent, FILE_ATTRIBUTE_DIRECTORY.0, &name, none, None)?;
             }
-            // This one finds out first what there is.
-            Job::Empty => return Ok(()),
-            Job::Undo(steps) => {
+            Job::CopyAs(files) => {
+                for (from, to) in files {
+                    if let (Some(folder), Some(name)) = (to.parent(), to.file_name()) {
+                        let (folder, name) = (item(folder)?, HSTRING::from(name));
+                        operation.CopyItem(&item(&from)?, &folder, &name, None)?;
+                    }
+                }
+            }
+            // These find out first what there is.
+            Job::Empty | Job::Number(..) | Job::Unpack(_) => return Ok(()),
+            Job::Undo(steps) | Job::Redo(steps) => {
                 for step in steps.iter().rev() {
                     match step {
                         Step::Created(path) => {
@@ -269,9 +434,13 @@ unsafe fn restore(operation: &IFileOperation, now: &Path, before: &Path) -> Resu
     let (Some(folder), Some(name)) = (before.parent(), before.file_name()) else {
         return Ok(());
     };
+    let name = HSTRING::from(name);
+    if now.parent() == Some(folder) {
+        return unsafe { operation.RenameItem(&item(now)?, &name, None) };
+    }
     // If that fails, the next line says why.
     let _ = std::fs::create_dir_all(folder);
-    unsafe { operation.MoveItem(&item(now)?, &item(folder)?, &HSTRING::from(name), None) }
+    unsafe { operation.MoveItem(&item(now)?, &item(folder)?, &name, None) }
 }
 
 unsafe fn item(path: &Path) -> Result<IShellItem> {
@@ -498,7 +667,15 @@ mod tests {
         });
         assert!(!a.exists() && !b.exists() && to.join("a.txt").exists());
         assert_eq!(outcome.new, [to.join("a.txt"), to.join("b.txt")]);
-        done(Job::Undo(outcome.steps));
+        let undone = done(Job::Undo(outcome.steps));
+        assert_eq!(undone.history, History::Undone);
+        assert!(a.exists() && b.exists() && !to.join("a.txt").exists());
+
+        // And there again, and back again.
+        let redone = done(Job::Redo(undone.steps));
+        assert_eq!(redone.history, History::Redone);
+        assert!(!a.exists() && !b.exists() && to.join("a.txt").exists());
+        done(Job::Undo(redone.steps));
         assert!(a.exists() && b.exists() && !to.join("a.txt").exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -516,9 +693,17 @@ mod tests {
         let name = place.file_name().unwrap().to_string_lossy();
         let note = place.with_file_name(name.replace("$R", "$I"));
         assert!(note.exists());
-        done(Job::Undo(outcome.steps));
+        let undone = done(Job::Undo(outcome.steps));
         assert_eq!(fs::read_to_string(&a).unwrap(), "a");
         assert!(!note.exists());
+
+        // Doing it again deletes the file again, wherever it ends up in the bin this time.
+        assert_eq!(undone.steps, [Step::Created(a.clone())]);
+        let redone = done(Job::Redo(undone.steps));
+        assert!(!a.exists());
+        assert!(matches!(&redone.steps[..], [Step::Recycled { from, .. }] if *from == a));
+        done(Job::Undo(redone.steps));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -627,8 +812,131 @@ mod tests {
             name: "c.md".into(),
         });
         assert_eq!(outcome.new, [root.join("c.md")]);
-        done(Job::Undo(outcome.steps));
+        let undone = done(Job::Undo(outcome.steps));
         assert!(a.exists() && !root.join("c.md").exists());
+        done(Job::Redo(undone.steps));
+        assert!(!a.exists() && root.join("c.md").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn names_in(folder: &Path) -> Vec<String> {
+        let names = fs::read_dir(folder).unwrap();
+        let mut names: Vec<String> = names
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn upper_and_lower_case_can_be_changed_undone_and_done_again() {
+        let root = folder("case");
+        let outcome = done(Job::Rename {
+            path: root.join("a.txt"),
+            name: "A.txt".into(),
+        });
+        assert_eq!(names_in(&root), ["A.txt", "b.txt", "to"]);
+        let undone = done(Job::Undo(outcome.steps));
+        assert_eq!(names_in(&root), ["a.txt", "b.txt", "to"]);
+        done(Job::Redo(undone.steps));
+        assert_eq!(names_in(&root), ["A.txt", "b.txt", "to"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_name_for_several_files_can_have_an_extension_for_all_of_them() {
+        let name = |text, ending| {
+            let Name { stem, ending } = Name::new(text, ending);
+            (stem, ending)
+        };
+        let plain = |stem: &str| (stem.to_owned(), None);
+        assert_eq!(name("Trip.jpg", ".jpg"), plain("Trip"));
+        assert_eq!(name("Trip", ".jpg"), plain("Trip"));
+        assert_eq!(name("Trip 2.0.jpg", ".jpg"), plain("Trip 2.0"));
+        assert_eq!(
+            name("Trip.png", ".jpg"),
+            ("Trip".into(), Some(".png".into()))
+        );
+        // The one that was edited is a folder.
+        assert_eq!(name("Trip 2.0", ""), plain("Trip 2.0"));
+        assert_eq!(name(".jpg", ".jpg"), plain(".jpg"));
+    }
+
+    #[test]
+    fn several_files_get_one_name_with_numbers() {
+        let root = folder("number");
+        for name in ["c.md", "Trip (2).txt"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let file = |name: &str| Numbered {
+            path: root.join(name),
+            ending: name.find('.').map_or("", |dot| &name[dot..]).into(),
+        };
+        let files: Arc<[Numbered]> = ["b.txt", "a.txt", "to", "c.md"].map(file).into();
+        let outcome = done(Job::Number(files, Name::new("Trip.txt", ".txt")));
+        let expected = [
+            "Trip (1).txt",
+            "Trip (2).txt",
+            "Trip (3).txt",
+            "Trip (4)",
+            "Trip (5).md",
+        ];
+        assert_eq!(names_in(&root), expected);
+        let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+        // The one that was there before keeps its name.
+        assert_eq!(read("Trip (2).txt"), "Trip (2).txt");
+        assert_eq!(
+            (read("Trip (1).txt"), read("Trip (3).txt")),
+            ("b".into(), "a".into())
+        );
+        let undone = done(Job::Undo(outcome.steps));
+        let before = ["Trip (2).txt", "a.txt", "b.txt", "c.md", "to"];
+        assert_eq!(names_in(&root), before);
+        let redone = done(Job::Redo(undone.steps));
+        assert_eq!(names_in(&root), expected);
+        done(Job::Undo(redone.steps));
+        assert_eq!(names_in(&root), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_can_swap_their_numbers() {
+        let root = folder("swap");
+        let path = |i: usize| root.join(format!("x ({i}).txt"));
+        for i in 1..=5 {
+            fs::write(path(i), i.to_string()).unwrap();
+        }
+        let files: Vec<Numbered> = (1..=5)
+            .rev()
+            .map(|i| Numbered {
+                path: path(i),
+                ending: ".txt".into(),
+            })
+            .collect();
+        let content = || {
+            let read = |i| fs::read_to_string(path(i)).unwrap();
+            (1..=5).map(read).collect::<String>()
+        };
+        let outcome = done(Job::Number(files.into(), Name::new("x", ".txt")));
+        // The one in the middle keeps its name, and nothing is left behind.
+        assert_eq!((content().as_str(), outcome.steps.len()), ("54321", 4));
+        assert_eq!(names_in(&root).len(), 5 + 3);
+        done(Job::Undo(outcome.steps));
+        assert_eq!(content(), "12345");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_new_name_never_replaces_a_file() {
+        let root = folder("taken");
+        let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+        assert!(!put(&a, &b) && !put(&b, &a));
+        assert_eq!(names_in(&root), ["a.txt", "b.txt", "to"]);
+        // Each gets the name of the other one.
+        let outcome = give_names(vec![(a.clone(), b.clone()), (b.clone(), a.clone())]);
+        assert_eq!((outcome.steps.len(), outcome.error), (2, None));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "b");
+        assert_eq!(names_in(&root), ["a.txt", "b.txt", "to"]);
         fs::remove_dir_all(root).unwrap();
     }
 

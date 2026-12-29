@@ -92,6 +92,7 @@ texts! {
     // ---------- List ----------
     ColumnName: "Name", "Name";
     ColumnModified: "Modified", "Geändert";
+    ColumnCreated: "Created", "Erstellt";
     ColumnDeleted: "Deleted", "Gelöscht";
     ColumnKind: "Type", "Typ";
     ColumnFolder: "Folder", "Ordner";
@@ -112,10 +113,19 @@ texts! {
     // ---------- Menus ----------
     OpenInNewTab: "Open in new tab", "In neuem Tab öffnen";
     OpenContaining: "Open the folder it is in", "Übergeordneten Ordner öffnen";
+    Copy: "Copy", "Kopieren";
     CopyPath: "Copy path", "Pfad kopieren";
+    Unpack: "Unpack", "Entpacken";
+    UnpackAll: "Unpack everything", "Alles entpacken";
+    Pin: "Pin to the sidebar", "An die Seitenleiste anheften";
+    Unpin: "Unpin from the sidebar", "Von der Seitenleiste lösen";
     NewFolder: "New folder", "Neuer Ordner";
     Undo: "Undo", "Rückgängig";
+    Redo: "Redo", "Wiederholen";
     ShowHidden: "Hidden files", "Versteckte Dateien";
+    ShowCreated: "Date created", "Erstelldatum";
+    KeepSort: "Remember the sorting", "Sortierung merken";
+    KeepTabs: "Remember the tabs", "Tabs merken";
     EmptyBin: "Empty the recycle bin", "Papierkorb leeren";
     Restore: "Restore", "Wiederherstellen";
     DeleteForever: "Delete permanently", "Endgültig löschen";
@@ -133,7 +143,17 @@ texts! {
         "Ordner, Laufwerke und Win+E öffnen sich dann in Ariadne statt im Windows Explorer. \
          Desktop und Taskleiste bleiben, wie sie sind.\n\n\
          Derselbe Menüpunkt schaltet das wieder aus. Mach das, bevor du Ariadne löschst.";
+    Unpacking: "Unpacking", "Entpacken";
+    OnlyToRead:
+        "Nothing can be changed inside a ZIP file. Unpack it first.",
+        "In einer ZIP-Datei lässt sich nichts ändern. Erst entpacken.";
     Failed: "That did not work: {0}", "Das hat nicht geklappt: {0}";
+    BadArchive:
+        "This ZIP file is damaged, or something else",
+        "Diese ZIP-Datei ist beschädigt oder etwas anderes";
+    BadFile:
+        "“{0}” is damaged in the ZIP file",
+        "„{0}“ ist in der ZIP-Datei beschädigt";
     BadName:
         "A name cannot contain any of these: \\ / : * ? \" < > |",
         "Diese Zeichen gehen in Namen nicht: \\ / : * ? \" < > |";
@@ -150,6 +170,10 @@ texts! {
         "To open it, restore it first",
         "Zum Öffnen erst wiederherstellen";
     NothingToUndo: "There is nothing to undo", "Es gibt nichts rückgängig zu machen";
+    NothingToRedo: "There is nothing to redo", "Es gibt nichts zu wiederholen";
+    NumberAll:
+        "{0} items get this name, and a number each",
+        "{0} Elemente bekommen diesen Namen und je eine Nummer";
     PathCopied: "Path copied", "Pfad kopiert";
 }
 

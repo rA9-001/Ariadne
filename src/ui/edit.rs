@@ -7,10 +7,12 @@ use super::{App, layout::Hit};
 use crate::{
     gfx::{Font, Rect, colorref},
     listing::Listing,
+    ops::Numbered,
 };
 use std::{
     cell::Cell,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use windows::{
     Win32::{
@@ -24,8 +26,8 @@ use windows::{
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Kind {
-    /// A new name for this file.
-    Rename(PathBuf),
+    /// A new name for this file, and for all of these if there are any.
+    Rename(PathBuf, Arc<[Numbered]>),
     Path,
     Search,
 }
@@ -109,7 +111,7 @@ impl Edit {
             .unwrap_or_else(|| (self.text(), before_first));
         let split = typed.rfind(['\\', '/']).map_or(0, |at| at + 1);
         let (folder, start) = typed.split_at(split);
-        let Ok(listing) = Listing::read(&base.join(folder)) else {
+        let Ok(listing) = Listing::read(&base.join(folder), false) else {
             return;
         };
         let start: Vec<u16> = start.encode_utf16().map(crate::query::lower).collect();
@@ -148,10 +150,10 @@ impl App {
     pub fn renaming(&self) -> Option<usize> {
         match &self.edit.as_ref()?.kind {
             // Usually the one with the focus. The list may have changed in the meantime.
-            Kind::Rename(path) if self.focused_path().as_ref() == Some(path) => {
+            Kind::Rename(path, _) if self.focused_path().as_ref() == Some(path) => {
                 self.tab().view.focus
             }
-            Kind::Rename(path) => {
+            Kind::Rename(path, _) => {
                 let tab = self.tab();
                 let entry = tab.listing.find(path)? as u32;
                 tab.view.order.iter().position(|&other| other == entry)
@@ -227,7 +229,7 @@ impl App {
                 };
                 area
             }
-            Kind::Rename(_) => match self.renaming() {
+            Kind::Rename(..) => match self.renaming() {
                 Some(position) => {
                     let mut line = self.line(position);
                     line.r = self.layout.columns[0].1.r - self.px(6);
@@ -240,7 +242,7 @@ impl App {
         let height = canvas.line(Font::Body);
         let place = Rect::sized(area.l, area.t + (area.h() - height) / 2, area.w(), height);
         // A field that is scrolled out of the list would lie on top of the header.
-        let hidden = matches!(edit.kind, Kind::Rename(_)) && place.and(self.layout.list) != place;
+        let hidden = matches!(edit.kind, Kind::Rename(..)) && place.and(self.layout.list) != place;
         let place = if hidden { Rect::default() } else { place };
         let mut now = RECT::default();
         unsafe {
@@ -268,6 +270,8 @@ impl App {
         let result = (edit.kind.clone(), edit.text());
         drop(edit);
         let _ = unsafe { SetFocus(Some(self.window)) };
+        // It said what the name is for.
+        self.notice = None;
         self.redraw_all();
         Some(result)
     }

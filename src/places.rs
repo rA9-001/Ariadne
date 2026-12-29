@@ -1,6 +1,7 @@
 //! The drives, the user's own folders, and the places that are not a folder on a disk.
 
 use crate::{
+    archive,
     event::{Event, Post},
     listing::{Listing, Raw},
     loc::{Key, t},
@@ -27,16 +28,28 @@ pub const COMPUTER: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 pub const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
 /// What a path leads to.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub enum Place {
     /// A folder on a disk, or on the network.
+    #[default]
     Folder,
     Computer,
     RecycleBin,
+    /// A ZIP file, or a folder in one.
+    Archive,
 }
 
 impl Place {
+    /// Asks the disk if there is something in the path that is called like a ZIP file.
     pub fn of(path: &Path) -> Self {
+        match Self::by_name(path) {
+            Self::Folder if archive::split(path).is_some() => Self::Archive,
+            place => place,
+        }
+    }
+
+    /// The same without looking whether a folder is one.
+    fn by_name(path: &Path) -> Self {
         match path.as_os_str() {
             path if path == COMPUTER => Self::Computer,
             path if path == RECYCLE_BIN => Self::RecycleBin,
@@ -59,7 +72,7 @@ pub fn special(text: &str) -> Option<PathBuf> {
 
 /// The way up. Above the drives is the place that shows all of them.
 pub fn parent(path: &Path) -> Option<PathBuf> {
-    match (Place::of(path), path.parent()) {
+    match (Place::by_name(path), path.parent()) {
         (Place::Computer, _) => None,
         (Place::Folder, Some(parent)) => Some(parent.into()),
         _ => Some(COMPUTER.into()),
@@ -68,10 +81,10 @@ pub fn parent(path: &Path) -> Option<PathBuf> {
 
 /// What a place is called: the last part of its path, or its name in the current language.
 pub fn title(path: &Path) -> String {
-    match Place::of(path) {
+    match Place::by_name(path) {
         Place::Computer => t(Key::Computer).into(),
         Place::RecycleBin => t(Key::RecycleBin).into(),
-        Place::Folder => {
+        _ => {
             let name = path.file_name().unwrap_or(path.as_os_str());
             name.to_string_lossy().trim_end_matches('\\').to_owned()
         }
@@ -254,7 +267,7 @@ pub fn known() -> Vec<Known> {
         .collect()
 }
 
-fn known_path(id: &GUID) -> Option<PathBuf> {
+pub fn known_path(id: &GUID) -> Option<PathBuf> {
     unsafe {
         let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let result = std::ffi::OsString::from_wide(path.as_wide());

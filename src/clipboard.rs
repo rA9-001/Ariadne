@@ -1,9 +1,11 @@
 //! Files on the clipboard, in the form every program on Windows understands.
 
+use crate::unpack::Loan;
 use std::{
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
+    sync::Mutex,
 };
 use windows::{
     Win32::{
@@ -35,14 +37,20 @@ impl Drop for Open {
     }
 }
 
-fn put(format: u32, bytes: &[u8]) -> Result<()> {
+/// Memory in the way other programs can have it.
+pub fn memory(bytes: &[u8]) -> Result<HGLOBAL> {
     unsafe {
         let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), GlobalLock(memory).cast(), bytes.len());
         let _ = GlobalUnlock(memory);
-        // From here on, the memory belongs to the clipboard.
-        SetClipboardData(format, Some(HANDLE(memory.0))).map(drop)
+        Ok(memory)
     }
+}
+
+fn put(format: u32, bytes: &[u8]) -> Result<()> {
+    let memory = memory(bytes)?;
+    // From here on, it belongs to the clipboard.
+    unsafe { SetClipboardData(format, Some(HANDLE(memory.0))) }.map(drop)
 }
 
 fn effect_format() -> u32 {
@@ -68,6 +76,46 @@ pub fn drop_files(paths: &[PathBuf]) -> Vec<u8> {
     }
     bytes.extend([0, 0]);
     bytes
+}
+
+/// For files in a ZIP file, which only Ariadne knows how to find.
+pub fn packed_format() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("Ariadne Packed Files")) }
+}
+
+/// What was put on the clipboard and is still packed.
+static PACKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Puts files in a ZIP file on the clipboard. For other programs, they are unpacked as soon as one
+/// of them asks.
+pub fn set_packed(window: HWND, paths: &[PathBuf]) -> Result<()> {
+    let _open = Open::new(window)?;
+    unsafe { EmptyClipboard()? };
+    *PACKED.lock().unwrap() = paths.to_vec();
+    put(packed_format(), &drop_files(paths))?;
+    put(effect_format(), &DROPEFFECT_COPY.0.to_le_bytes())?;
+    // Windows returns the missing data, which looks like an error.
+    let _ = unsafe { SetClipboardData(CF_HDROP.0 as u32, None) };
+    Ok(())
+}
+
+/// Another program asks for them now. It has opened the clipboard for that.
+pub fn unpack() {
+    let packed = PACKED.lock().unwrap().clone();
+    if let Ok(loan) = Loan::new(&packed)
+        && loan.unpack().is_ok()
+    {
+        let _ = put(CF_HDROP.0 as u32, &drop_files(&loan.paths()));
+    }
+}
+
+/// Nobody can ask any more, because the window closes.
+pub fn unpack_for_good(window: HWND) {
+    if let Ok(_open) = Open::new(window)
+        && unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == window)
+    {
+        unpack();
+    }
 }
 
 /// Puts files on the clipboard, to be copied or to be moved.
@@ -98,6 +146,9 @@ pub fn set_text(window: HWND, text: &str) -> Result<()> {
 pub fn files(window: HWND) -> Option<(Vec<PathBuf>, bool)> {
     let _open = Open::new(window).ok()?;
     unsafe {
+        if let Ok(packed) = GetClipboardData(packed_format()) {
+            return Some((paths(HDROP(packed.0)), false));
+        }
         let paths = paths(HDROP(GetClipboardData(CF_HDROP.0 as u32).ok()?.0));
         let cut = GetClipboardData(effect_format()).is_ok_and(|data| {
             let memory = HGLOBAL(data.0);

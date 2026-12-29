@@ -10,17 +10,17 @@ mod tab;
 mod view;
 
 use crate::{
-    clipboard, drag,
+    archive, clipboard, drag,
     event::{self, Event, Post, WM_EVENT},
     folder::Folder,
     gfx::{Canvas, Rect},
     icons::Icons,
     listing::Listing,
     loc::{Key, t, tf},
-    ops::{self, Deleted, Job, Step},
+    ops::{self, Deleted, History, Job, Name, Numbered, Step},
     places::{self, Drive, Known, Place},
     search::Search,
-    settings::Settings,
+    settings::{Settings, Tabs},
     shell,
     takeover::Takeover,
     theme::Theme,
@@ -32,8 +32,13 @@ use modal::Later;
 use std::{
     cell::RefCell,
     collections::HashSet,
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, channel},
+    sync::{
+        Arc,
+        mpsc::{Receiver, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -73,11 +78,19 @@ pub struct App {
 
     tabs: Vec<Tab>,
     active: usize,
+    /// Tabs that were closed, and where they were. The latest is the last.
+    closed: Vec<(usize, Tab)>,
     known: Vec<Known>,
     drives: Vec<Drive>,
+    /// How many lines of the sidebar are scrolled away.
+    side_top: usize,
+    /// Nobody asked this window for a certain folder, so its tabs are the ones to remember.
+    is_main: bool,
 
     /// What can be undone, the latest last.
     undo: Vec<Vec<Step>>,
+    /// What was undone, and can be done again.
+    redo: Vec<Vec<Step>>,
     /// Files that were cut, and the state of the clipboard this belongs to.
     cut: (HashSet<PathBuf>, u32),
     /// Copying and the like that is still going on.
@@ -125,6 +138,23 @@ pub fn with<R>(act: impl FnOnce(&mut App) -> R) -> Option<R> {
     Some(result)
 }
 
+/// Says what went wrong while Windows has the mouse.
+pub fn complain(error: &str) {
+    with(|app| app.say(tf(Key::Failed, &[error])));
+}
+
+/// Whether the mouse is over a window of Ariadne, this one or another.
+pub fn is_under_mouse() -> bool {
+    let mut point = POINT::default();
+    let mut name = [0; 32];
+    let length = unsafe {
+        let _ = GetCursorPos(&mut point);
+        let window = GetAncestor(WindowFromPoint(point), GA_ROOT);
+        GetClassNameW(window, &mut name)
+    };
+    name[..length.max(0) as usize] == *unsafe { CLASS.as_wide() }
+}
+
 /// The same for when there is no result.
 fn act(act: impl FnOnce(&mut App)) {
     with(act);
@@ -136,11 +166,26 @@ const FIRST: Duration = Duration::from_millis(150);
 /// The same for every other folder.
 const NEXT: Duration = Duration::from_millis(60);
 
-pub fn run(path: PathBuf, select: Option<PathBuf>, settings: Settings) {
+/// Shows a folder, with something in it selected if there is a second path. Without `target`,
+/// that is where the last window was, or else all drives.
+pub fn run(target: Option<(PathBuf, Option<PathBuf>)>, settings: Settings) {
     let (sender, events) = channel();
     let post = Post(sender);
-    let mut tab = Tab::new(path);
-    tab.wanted.extend(select);
+    let is_main = target.is_none();
+    let Tabs { mut paths, active } = settings
+        .tabs
+        .clone()
+        .filter(|_| is_main)
+        .unwrap_or_default();
+    let (path, select) = target.unwrap_or((places::COMPUTER.into(), None));
+    if paths.is_empty() {
+        paths.push(path);
+    }
+    let order = settings.sort.unwrap_or_default();
+    let tabs = paths.into_iter().map(|path| Tab::new(path, order));
+    let mut tabs: Vec<Tab> = tabs.collect();
+    let active = active.min(tabs.len() - 1);
+    tabs[active].wanted.extend(select);
     let mut app = App {
         window: HWND::default(),
         title: String::new(),
@@ -152,11 +197,15 @@ pub fn run(path: PathBuf, select: Option<PathBuf>, settings: Settings) {
         icons: Icons::new(post.clone()),
         post,
         events,
-        tabs: vec![tab],
-        active: 0,
+        tabs,
+        active,
+        closed: Vec::new(),
         known: Vec::new(),
         drives: Vec::new(),
+        side_top: 0,
+        is_main,
         undo: Vec::new(),
+        redo: Vec::new(),
         cut: Default::default(),
         jobs: 0,
         going: Going::default(),
@@ -197,7 +246,10 @@ pub fn run(path: PathBuf, select: Option<PathBuf>, settings: Settings) {
     // None of this is needed for the first picture.
     let _ = unsafe { OleInitialize(None) };
     drag::register(window);
-    thread::spawn(|| Takeover::default().repair());
+    thread::spawn(|| {
+        Takeover::default().repair();
+        archive::tidy_up();
+    });
 
     let mut message = MSG::default();
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
@@ -281,13 +333,22 @@ impl App {
     fn read(&mut self) {
         self.turn += 1;
         let (turn, post) = (self.turn, self.post.clone());
+        let created = self.settings.created;
+        self.forget_archive();
         let tab = self.tab_mut();
         tab.turn = turn;
         if tab.shows_drives() {
             self.show_drives();
             self.load_drives();
         } else {
-            tab.folder = Some(Folder::open(tab.path.clone(), turn, post));
+            tab.folder = Some(Folder::open(tab.path.clone(), created, turn, post));
+        }
+    }
+
+    /// What is known about a ZIP file only takes up room when nobody looks at it.
+    fn forget_archive(&self) {
+        if !self.tab().shows_archive() {
+            archive::forget();
         }
     }
 
@@ -322,6 +383,7 @@ impl App {
     fn arrived(&mut self) {
         self.read();
         self.await_folder(NEXT);
+        self.typed.0.clear();
         self.notice = None;
         self.hot = None;
         self.press = None;
@@ -372,7 +434,8 @@ impl App {
     }
 
     fn open_tab(&mut self, path: PathBuf, show: bool) {
-        self.tabs.insert(self.active + 1, Tab::new(path));
+        let order = self.settings.sort.unwrap_or_default();
+        self.tabs.insert(self.active + 1, Tab::new(path, order));
         if show {
             self.show_tab(self.active + 1)
         } else {
@@ -404,7 +467,9 @@ impl App {
             return self.later.push(Later::Close);
         }
         self.edit = None;
-        self.tabs.remove(index);
+        let mut tab = self.tabs.remove(index);
+        tab.rest();
+        self.closed.push((index, tab));
         if index < self.active {
             self.active -= 1;
         } else if index == self.active {
@@ -413,6 +478,16 @@ impl App {
         }
         self.hot = None;
         self.redraw_all();
+    }
+
+    /// Brings back the tab that was closed last.
+    fn reopen_tab(&mut self) {
+        if let Some((index, tab)) = self.closed.pop() {
+            let index = index.min(self.tabs.len());
+            self.tabs.insert(index, tab);
+            self.active += (index <= self.active) as usize;
+            self.show_tab(index);
+        }
     }
 
     // ---------- Search ----------
@@ -441,7 +516,7 @@ impl App {
     /// Looks in everything below the folder.
     fn search(&mut self) {
         let roots = match self.tab().place() {
-            Place::Folder => vec![self.tab().path.clone()],
+            Place::Folder | Place::Archive => vec![self.tab().path.clone()],
             Place::Computer => places::searchable(&self.drives),
             // Nothing is below it.
             Place::RecycleBin => return,
@@ -510,7 +585,7 @@ impl App {
         let (folders, files): (Vec<_>, Vec<_>) = tab
             .view
             .selection()
-            .partition(|&entry| tab.listing.entries[entry].is_folder());
+            .partition(|&entry| tab.opens_here(entry));
         let paths = |entries: Vec<usize>| -> Vec<PathBuf> {
             entries
                 .into_iter()
@@ -540,10 +615,15 @@ impl App {
 
     fn copy(&mut self, cut: bool) {
         let paths = self.tab().selection();
-        if paths.is_empty() || !self.tab().has_files() {
+        if paths.is_empty() || !self.tab().can_be_copied() || cut && self.is_only_to_read() {
             return;
         }
-        match clipboard::set_files(self.window, &paths, cut) {
+        let copied = if self.tab().shows_archive() {
+            clipboard::set_packed(self.window, &paths)
+        } else {
+            clipboard::set_files(self.window, &paths, cut)
+        };
+        match copied {
             Ok(()) => {
                 let paths = if cut {
                     paths.into_iter().collect()
@@ -557,6 +637,22 @@ impl App {
         self.redraw_list();
     }
 
+    /// Says so if nothing can be changed here.
+    fn is_only_to_read(&mut self) -> bool {
+        let packed = self.tab().shows_archive();
+        if packed {
+            self.say(t(Key::OnlyToRead).into());
+        }
+        packed
+    }
+
+    /// Unpacks the ZIP file on display.
+    fn unpack(&mut self) {
+        if let Some((file, _)) = archive::split(&self.tab().path) {
+            self.start(Job::Unpack(file));
+        }
+    }
+
     fn is_cut(&self, position: usize) -> bool {
         let (files, version) = &self.cut;
         if files.is_empty() || *version != clipboard::version() {
@@ -567,6 +663,9 @@ impl App {
     }
 
     fn paste(&mut self) {
+        if self.is_only_to_read() {
+            return;
+        }
         let Some(to) = self.tab().target().map(PathBuf::from) else {
             return;
         };
@@ -582,6 +681,9 @@ impl App {
     }
 
     fn delete(&mut self, forever: bool) {
+        if self.is_only_to_read() {
+            return;
+        }
         let tab = self.tab();
         let paths = tab.selection();
         if paths.is_empty() {
@@ -616,7 +718,17 @@ impl App {
         }
     }
 
+    fn redo(&mut self) {
+        match self.redo.pop() {
+            Some(steps) => self.start(Job::Redo(steps)),
+            None => self.say(t(Key::NothingToRedo).into()),
+        }
+    }
+
     fn new_folder(&mut self) {
+        if self.is_only_to_read() {
+            return;
+        }
         if let Some(folder) = self.tab().target() {
             let path = ops::free_name(folder, t(Key::NewFolder));
             self.start(Job::NewFolder { path });
@@ -631,17 +743,47 @@ impl App {
     }
 
     fn rename(&mut self) {
+        if self.is_only_to_read() {
+            return;
+        }
         let tab = self.tab();
-        let Some(focus) = tab.view.focus.filter(|_| tab.has_files()) else {
+        let view = &tab.view;
+        // After Ctrl+A, the focus can be nowhere.
+        let focus = view.focus.filter(|&focus| view.is_selected(focus));
+        let first = || (0..view.len()).find(|&position| view.is_selected(position));
+        let focus = focus.or_else(first).or(view.focus);
+        let Some(focus) = focus.filter(|_| tab.has_files()) else {
             return;
         };
-        let index = tab.view.entry(focus);
+        let file = |index| {
+            let entry = &tab.listing.entries[index];
+            let ending = &tab.listing.name(entry)[tab.listing.stem(entry)..];
+            Numbered {
+                path: tab.listing.path(index),
+                ending: OsString::from_wide(ending),
+            }
+        };
+        let several = view.count() > 1;
+        let all: Arc<[Numbered]> = if several {
+            view.selection().map(file).collect()
+        } else {
+            Arc::default()
+        };
+        let index = view.entry(focus);
         let entry = &tab.listing.entries[index];
         let name = String::from_utf16_lossy(tab.listing.name(entry));
         let (path, stem) = (tab.listing.path(index), tab.listing.stem(entry) as i32);
         self.reveal(focus);
-        self.tab_mut().view.select(focus, view::How::Alone);
-        self.begin_edit(Kind::Rename(path), &name, (0, stem));
+        if several {
+            self.tab_mut().view.look_at(focus);
+        } else {
+            self.tab_mut().view.select(focus, view::How::Alone);
+        }
+        let count = all.len();
+        self.begin_edit(Kind::Rename(path, all), &name, (0, stem));
+        if several {
+            self.say(tf(Key::NumberAll, &[&crate::format::count(count)]));
+        }
     }
 
     /// Takes over what was typed into the field.
@@ -649,7 +791,7 @@ impl App {
         let Some((kind, text)) = self.end_edit() else {
             return;
         };
-        if let Kind::Rename(path) = kind {
+        if let Kind::Rename(path, all) = kind {
             // Windows cuts these off as well.
             let name = text.trim().trim_end_matches('.').to_owned();
             if name.is_empty() || path.file_name().is_some_and(|old| old == name.as_str()) {
@@ -658,7 +800,13 @@ impl App {
             if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
                 return self.say(t(Key::BadName).into());
             }
-            self.start(Job::Rename { path, name });
+            if all.is_empty() {
+                return self.start(Job::Rename { path, name });
+            }
+            let ending = all.iter().find(|file| file.path == path);
+            let ending = ending.map(|file| file.ending.to_string_lossy());
+            let name = Name::new(&name, &ending.unwrap_or_default());
+            self.start(Job::Number(all, name));
         }
     }
 
@@ -668,7 +816,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let here = self.tab().target().map(PathBuf::from).unwrap_or_default();
+        let here = self.tab().address().map(PathBuf::from).unwrap_or_default();
         let path = crate::clean(&here, &crate::expand(text));
         if Place::of(&path) != Place::Folder || shell::is_folder(&path) {
             self.go(path);
@@ -736,7 +884,12 @@ impl App {
                 }
             }
             Event::Finished(outcome) => self.finished(outcome),
-            Event::Opened => self.job_done(),
+            Event::Opened(error) => {
+                if let Some(error) = error {
+                    self.say(tf(Key::Failed, &[&error]));
+                }
+                self.job_done();
+            }
             Event::Go(path) => self.go(path),
         }
     }
@@ -797,7 +950,7 @@ impl App {
         if self
             .edit
             .as_ref()
-            .is_some_and(|edit| matches!(edit.kind, Kind::Rename(_)))
+            .is_some_and(|edit| matches!(edit.kind, Kind::Rename(..)))
             && self.renaming().is_none()
         {
             self.edit = None;
@@ -809,8 +962,24 @@ impl App {
     }
 
     fn finished(&mut self, outcome: ops::Outcome) {
+        self.follow(&outcome.steps);
         if !outcome.steps.is_empty() {
-            self.undo.push(outcome.steps);
+            match outcome.history {
+                History::New => {
+                    self.redo.clear();
+                    self.undo.push(outcome.steps);
+                }
+                History::Undone => self.redo.push(outcome.steps),
+                History::Redone => self.undo.push(outcome.steps),
+            }
+        }
+        if let Some(file) = &outcome.archive
+            && let [folder] = &outcome.new[..]
+            && self.tab().shows_archive()
+            && self.tab().path.starts_with(file)
+        {
+            // Whoever unpacks what they look at wants to go on with the files.
+            self.go(folder.clone());
         }
         if let Some(error) = &outcome.error {
             self.say(tf(Key::Failed, &[error]));
@@ -833,8 +1002,50 @@ impl App {
         self.job_done();
     }
 
+    // ---------- The sidebar ----------
+
+    /// Whether a folder can be put into the sidebar, or taken out of it again.
+    fn pinning(&self, path: &Path) -> Option<Key> {
+        let is_there = self.known.iter().any(|known| known.path == path)
+            || self.drives.iter().any(|drive| drive.root == path);
+        if self.settings.pins.iter().any(|pin| pin == path) {
+            Some(Key::Unpin)
+        } else {
+            (!is_there && Place::of(path) == Place::Folder).then_some(Key::Pin)
+        }
+    }
+
+    fn pin(&mut self, path: PathBuf, on: bool) {
+        self.settings.change(|settings| {
+            settings.pins.retain(|pin| *pin != path);
+            if on {
+                settings.pins.push(path.clone());
+            }
+        });
+        self.redraw_all();
+    }
+
+    /// Folders in the sidebar that were moved or have another name are still the same folders.
+    fn follow(&mut self, steps: &[Step]) {
+        let moved = |pin: &PathBuf| {
+            steps.iter().find_map(|step| match step {
+                Step::Moved { from, to } if pin == from => Some(to.clone()),
+                Step::Moved { from, to } => Some(to.join(pin.strip_prefix(from).ok()?)),
+                _ => None,
+            })
+        };
+        if self.settings.pins.iter().any(|pin| moved(pin).is_some()) {
+            self.settings.change(|settings| {
+                for pin in &mut settings.pins {
+                    *pin = moved(pin).unwrap_or_else(|| std::mem::take(pin));
+                }
+            });
+        }
+    }
+
     fn job_done(&mut self) {
         self.jobs -= 1;
+        self.forget_archive();
         if self.closing && self.jobs == 0 {
             self.later.push(Later::Close);
         }
@@ -848,7 +1059,7 @@ impl App {
         let folder = |path: &Path| match Place::of(path) {
             Place::Folder => Some(drag::Place::Folder(path.to_path_buf())),
             Place::RecycleBin => Some(drag::Place::RecycleBin),
-            Place::Computer => None,
+            Place::Computer | Place::Archive => None,
         };
         let tab = self.tab();
         let inside = |hit| {
@@ -866,13 +1077,14 @@ impl App {
             }
             Some(Hit::Space | Hit::Scroll) => inside(None),
             Some(Hit::Known(i)) => (hit, folder(&self.known[i].path)),
+            Some(Hit::Pin(i)) => (hit, folder(&self.settings.pins[i])),
             Some(Hit::Drive(i)) => (hit, folder(&self.drives[i].root)),
             Some(Hit::Crumb(i)) => (hit, folder(&self.layout.crumbs[i].path)),
             Some(Hit::Tab(i) | Hit::CloseTab(i)) => (Some(Hit::Tab(i)), folder(&self.tabs[i].path)),
             Some(Hit::RecycleBin) => (hit, Some(drag::Place::RecycleBin)),
             _ => (None, None),
         };
-        self.mark_drop(mark);
+        self.mark_drop(mark.filter(|_| place.is_some()));
         place
     }
 
@@ -892,11 +1104,25 @@ impl App {
 
     // ---------- The end ----------
 
+    /// Writes down what the next window needs to know.
+    fn remember(&mut self) {
+        let (window, maximized) = frame::placement(self.window);
+        let tabs = Tabs {
+            paths: self.tabs.iter().map(|tab| tab.path.clone()).collect(),
+            active: self.active,
+        };
+        let is_main = self.is_main;
+        self.settings.change(|settings| {
+            (settings.window, settings.maximized) = (Some(window), maximized);
+            if let Some(old) = settings.tabs.as_mut().filter(|_| is_main) {
+                *old = tabs.clone();
+            }
+        });
+    }
+
     /// Whether the window can go now.
     fn close(&mut self) -> bool {
-        let (window, maximized) = frame::placement(self.window);
-        (self.settings.window, self.settings.maximized) = (Some(window), maximized);
-        self.settings.save();
+        self.remember();
         // Ending the program would also end what is being copied.
         self.closing = self.jobs > 0;
         !self.closing
@@ -1015,6 +1241,10 @@ unsafe extern "system" fn procedure(
             Some(false) => drop(unsafe { ShowWindow(window, SW_HIDE) }),
             _ => drop(unsafe { DestroyWindow(window) }),
         },
+        WM_RENDERFORMAT => clipboard::unpack(),
+        WM_RENDERALLFORMATS => clipboard::unpack_for_good(window),
+        // The PC is about to be turned off, and nobody closes the window before that.
+        WM_ENDSESSION if wparam.0 != 0 => act(App::remember),
         WM_DESTROY => unsafe {
             let _ = RevokeDragDrop(window);
             PostQuitMessage(0);

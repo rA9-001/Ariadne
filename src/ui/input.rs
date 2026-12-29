@@ -2,9 +2,11 @@
 
 use super::{App, edit::Kind, layout::Hit, modal::Later, view::How, with};
 use crate::{
+    archive,
     gfx::{Font, Rect},
     places::{self, Place},
-    sort::Column,
+    settings::Settings,
+    sort::{Column, Sort},
 };
 use std::{
     path::{Path, PathBuf},
@@ -22,6 +24,8 @@ pub enum Press {
     /// Something that acts when the button is released on it.
     Button(Hit),
     Tab(usize),
+    /// A folder the user put into the sidebar, and whether it is somewhere else now.
+    Pin(usize, bool),
     /// Files that will be dragged if the mouse moves. If it does not, only `alone` stays selected.
     Items {
         at: (i32, i32),
@@ -105,7 +109,7 @@ impl App {
                 self.set_hot(self.hit(x, y).filter(|&other| other == hit));
             }
             // Drives stay where they are, and what was deleted is restored first.
-            Press::Items { .. } if !self.tabs[self.active].has_files() => {}
+            Press::Items { .. } if !self.tabs[self.active].can_be_copied() => {}
             Press::Items { at, .. } => {
                 let (dx, dy) = (x - at.0, y - at.1);
                 if dx.abs().max(dy.abs()) > self.px(4) {
@@ -123,6 +127,17 @@ impl App {
                     self.active = to;
                     self.press = Some(Press::Tab(to));
                     self.redraw(self.layout.title);
+                }
+            }
+            Press::Pin(from, _) => {
+                let from = *from;
+                if let Some(Hit::Pin(to)) = self.hit(x, y)
+                    && to != from
+                {
+                    let pin = self.settings.pins.remove(from);
+                    self.settings.pins.insert(to, pin);
+                    self.press = Some(Press::Pin(to, true));
+                    self.redraw(self.layout.side);
                 }
             }
             Press::Scroll(grab) => {
@@ -243,6 +258,7 @@ impl App {
                 }
                 Press::Tab(i)
             }
+            Hit::Pin(i) => Press::Pin(i, false),
             Hit::Item(position) => {
                 let selected = self.tab().view.is_selected(position);
                 let on_name = self.tab().shows_drives() || self.is_on_name(position, x);
@@ -305,6 +321,14 @@ impl App {
         let _ = unsafe { ReleaseCapture() };
         match press {
             Some(Press::Button(hit)) if self.hit(x, y) == Some(hit) => self.click(hit),
+            Some(Press::Pin(i, false)) if self.hit(x, y) == Some(Hit::Pin(i)) => {
+                self.click(Hit::Pin(i));
+            }
+            Some(Press::Pin(_, true)) => {
+                let pins = self.settings.pins.clone();
+                let sorted = |settings: &mut Settings| settings.pins = pins.clone();
+                self.settings.change(sorted);
+            }
             Some(Press::Items {
                 alone: Some(position),
                 ..
@@ -339,6 +363,7 @@ impl App {
             Hit::ClearSearch => self.clear_search(),
             Hit::Column(column) => self.sort_by(column),
             Hit::Restore => self.restore(),
+            Hit::Unpack if self.tab().error.is_none() => self.unpack(),
             Hit::EmptyBin if self.tab().view.len() > 0 => self.later.push(Later::EmptyBin),
             Hit::Menu => {
                 let area = self.area(hit);
@@ -359,6 +384,7 @@ impl App {
             Hit::Computer => places::COMPUTER.into(),
             Hit::RecycleBin => places::RECYCLE_BIN.into(),
             Hit::Known(i) => self.known.get(i)?.path.clone(),
+            Hit::Pin(i) => self.settings.pins.get(i)?.clone(),
             Hit::Drive(i) => self.drives.get(i)?.root.clone(),
             Hit::Crumb(i) => self.layout.crumbs.get(i)?.path.clone(),
             _ => return None,
@@ -379,7 +405,7 @@ impl App {
             Some(Hit::Item(position)) => {
                 let tab = self.tab();
                 let index = tab.view.entry(position);
-                if tab.listing.entries[index].is_folder() && !tab.shows_bin() {
+                if tab.opens_here(index) {
                     self.open_tab(tab.listing.path(index), false);
                 }
             }
@@ -414,7 +440,9 @@ impl App {
             Some(Hit::RecycleBin) => self.later.push(Later::BinMenu(at)),
             _ => {
                 let path = hit.and_then(|hit| self.place(hit));
-                if let Some(path) = path.filter(|path| Place::of(path) == Place::Folder) {
+                let has_menu =
+                    |path: &PathBuf| matches!(Place::of(path), Place::Folder | Place::Archive);
+                if let Some(path) = path.filter(has_menu) {
                     self.later.push(Later::PlaceMenu(path, at));
                 }
             }
@@ -425,6 +453,7 @@ impl App {
     fn list_menu(&mut self, selected: bool, at: POINT) {
         let tab = self.tab();
         let menu = match (tab.place(), selected) {
+            (Place::Archive, _) => Some(Later::PackedMenu(at)),
             _ if tab.search.is_some() => selected.then_some(Later::FileMenu(at)),
             (Place::Folder, true) => Some(Later::FileMenu(at)),
             (Place::Folder, false) => Some(Later::FolderMenu(at)),
@@ -466,14 +495,20 @@ impl App {
         let (row, height) = (self.row(), self.layout.list.h());
         // Windows says "a whole page" with the largest number there is.
         let notch = (lines as i64 * row as i64).min(height as i64) as i32;
+        let (x, y) = self.pointer();
+        // The sidebar goes line by line, and only if there is no room for all of them.
+        let side = self.layout.side_last > 0 && self.layout.side.contains(x, y);
         // A touchpad sends parts of a notch, which add up.
-        self.wheel += turned * notch;
+        self.wheel += turned * if side { 3 } else { notch };
         let by = self.wheel / 120;
         self.wheel -= by * 120;
+        if side {
+            self.side_top = self.side_top.saturating_add_signed(-by as isize);
+            return self.redraw(self.layout.side);
+        }
         let before = self.tab().view.top;
         self.tab_mut().view.scroll(-by, row, height);
         if self.tab().view.top != before {
-            let (x, y) = self.pointer();
             self.hot = self.hit(x, y).filter(|hit| *hit != Hit::Space);
             self.redraw_list();
         }
@@ -486,7 +521,7 @@ impl App {
     }
 
     fn edit_path(&mut self) {
-        let path = self.tab().target().unwrap_or(Path::new(""));
+        let path = self.tab().address().unwrap_or(Path::new(""));
         let path = path.to_string_lossy().into_owned();
         self.begin_edit(Kind::Path, &path, (0, -1));
     }
@@ -501,13 +536,39 @@ impl App {
         let tab = self.tab_mut();
         tab.sort_by(column);
         tab.arrange(hidden);
+        let order = tab.order;
+        if self.settings.sort.is_some_and(|before| before != order) {
+            // Another window may have turned that off.
+            self.settings
+                .change(|settings| settings.sort = settings.sort.and(Some(order)));
+        }
+        self.redraw_all();
+    }
+
+    /// Shows when the files were created, or not any more.
+    pub fn toggle_created(&mut self) {
+        let created = !self.settings.created;
+        // Without the column, nobody could see what the order is.
+        let forget = |order: &mut Sort| {
+            if !created && order.by == Column::Created {
+                *order = Sort::default();
+            }
+        };
+        self.settings.change(|settings| {
+            settings.created = created;
+            settings.sort.iter_mut().for_each(forget);
+        });
+        self.tabs.iter_mut().for_each(|tab| forget(&mut tab.order));
+        let tab = self.tab();
+        if tab.target().is_some() && tab.search.is_none() {
+            self.read();
+        }
         self.redraw_all();
     }
 
     pub fn toggle_hidden(&mut self) {
-        self.settings.hidden = !self.settings.hidden;
-        self.settings.save();
-        let hidden = self.settings.hidden;
+        let hidden = !self.settings.hidden;
+        self.settings.change(|settings| settings.hidden = hidden);
         self.tabs.iter_mut().for_each(|tab| tab.arrange(hidden));
         self.redraw_all();
     }
@@ -530,6 +591,9 @@ impl App {
                     // What the shell says about a deleted file is not what it was.
                     if paths.is_empty() || tab.shows_bin() {
                         paths = vec![tab.path.clone()];
+                    }
+                    if let Some((file, _)) = archive::split(&tab.path) {
+                        paths = vec![file];
                     }
                     self.later.push(Later::Properties(paths));
                 }
@@ -569,14 +633,17 @@ impl App {
                         tab.selection()
                     };
                     if paths.is_empty() {
-                        paths.extend(tab.target().map(PathBuf::from));
+                        paths.extend(tab.address().map(PathBuf::from));
                     }
                     self.copy_paths(&paths);
                 }
                 (_, Some('C')) => self.copy(false),
                 (_, Some('X')) => self.copy(true),
                 (_, Some('V')) => self.paste(),
+                (_, Some('Z')) if shift => self.redo(),
                 (_, Some('Z')) => self.undo(),
+                (_, Some('Y')) => self.redo(),
+                (_, Some('T')) if shift => self.reopen_tab(),
                 (_, Some('T')) => self.new_tab(),
                 (_, Some('W')) => self.close_tab(self.active),
                 (_, Some('N')) if shift => self.new_folder(),
@@ -678,7 +745,7 @@ impl App {
 
     fn edit_key(&mut self, key: u16) -> bool {
         let (ctrl, shift, alt) = (is_held(VK_CONTROL), is_held(VK_SHIFT), is_held(VK_MENU));
-        let here = self.tab().target().map(PathBuf::from).unwrap_or_default();
+        let here = self.tab().address().map(PathBuf::from).unwrap_or_default();
         let Some(edit) = &mut self.edit else {
             return false;
         };
@@ -687,7 +754,7 @@ impl App {
             VK_ESCAPE if kind == Kind::Search => self.clear_search_and_focus(),
             VK_ESCAPE => drop(self.end_edit()),
             VK_RETURN => match kind {
-                Kind::Rename(_) => self.finish_edit(),
+                Kind::Rename(..) => self.finish_edit(),
                 Kind::Path => {
                     if let Some((_, text)) = self.end_edit() {
                         self.enter_path(&text);
@@ -753,10 +820,15 @@ impl App {
 
     pub fn activated(&mut self, active: bool) {
         self.focused = active;
+        if active {
+            // Another window may have changed these.
+            let Settings { pins, sort, .. } = Settings::load();
+            (self.settings.pins, self.settings.sort) = (pins, sort);
+        }
         // Drives that can be ejected are not watched, so this is the moment to look again.
         // The same goes for how much is on a drive, which only matters where it is shown.
         let tab = self.tab();
-        let look = tab.shows_drives() || tab.target().is_some_and(places::is_removable);
+        let look = tab.shows_drives() || tab.address().is_some_and(places::is_removable);
         if active && !tab.loading && look {
             self.refresh_and_select(Vec::new());
         }

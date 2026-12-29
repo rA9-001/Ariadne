@@ -149,6 +149,35 @@ happens, and `Ctrl+Z` goes back through them.
 If the window is closed while files are still being copied, it disappears, and the process ends
 when they are done.
 
+What was undone can be done again with `Ctrl+Y`, until Ariadne changes something else. Undoing a copy
+puts it into the recycle bin and does not delete it, and `Ctrl+Y` takes it out again.
+
+## ZIP files
+
+At the end of a ZIP file is a list of everything in it. Ariadne reads only that to show it, so a file
+with 100,000 entries in 200 folders is on display after 0.07 s and takes 10 MB of memory until it is
+closed.
+
+Everything in there is packed on its own. Up to eight threads unpack at the same time, each with its
+own files, and compare the checksums. What is damaged is not kept. "Windows" is the part of it that the
+Explorer uses, asked to unpack the same file:
+
+| ZIP file | Ariadne | Windows | `tar.exe` |
+| --- | --- | --- | --- |
+| 1,000 small files, 4 MB | 0.38 s | 12.9 s | 0.90 s |
+| 6 large files, 150 MB | 0.13 s | 1.3 s | 0.40 s |
+
+- **No name leads out of the folder** that is unpacked into, and no file gets larger than the list
+  says.
+- **If the ZIP file is from the internet**, so is everything that comes out of it, and Windows warns
+  about programs as usual.
+- **Windows does what needs a question**: passwords, names that are taken, folders that need
+  administrator rights, and methods of packing that are rare.
+- **Other programs get real files.** Copying unpacks nothing yet. Only when another program asks for
+  the files, or they are dropped there, they are unpacked into `%TEMP%\Ariadne`. A file that is opened
+  from a ZIP file is there as well, and cannot be changed, because the change would be lost. What is
+  older than a day is deleted.
+
 ## Drives
 
 The start view asks every drive on a thread of its own. One that sleeps, or a network drive that is
@@ -205,8 +234,9 @@ A default verb that was there before is written down and comes back when Ariadne
 the executable was moved, start it once from its new place, and it corrects the keys.
 
 For setting up a PC with a script, `ariadne.exe --set-default` and `ariadne.exe --remove` do the
-same as the menu. `ariadne.exe <folder>` opens a folder, `ariadne.exe shell:RecycleBinFolder` the
+same as the menu. `ariadne.exe <folder>` opens a folder or a ZIP file, `ariadne.exe shell:RecycleBinFolder` the
 recycle bin, and `ariadne.exe /select,<file>` selects a file in its folder.
 
-Settings are in `%AppData%\Ariadne\settings.txt`. To remove Ariadne, turn the takeover off, then
+Settings, pinned folders and, if they are to be remembered, the sorting and the tabs of the window that
+was closed last are in `%AppData%\Ariadne\settings.txt`. To remove Ariadne, turn the takeover off, then
 delete the executable, this folder and `%LocalAppData%\Ariadne`.

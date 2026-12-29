@@ -3,7 +3,7 @@
 > *Ariadne* (Ἀριάδνη) — the princess of Crete who gave Theseus a thread before he went into the
 > labyrinth. He found his way back along it, and so could everybody after him.
 
-A file explorer for Windows that opens instantly. One 760 KB executable, no installer, no
+A file explorer for Windows that opens instantly. One 890 KB executable, no installer, no
 runtime, and nothing in it that you do not need every day.
 
 <img src="docs/ariadne.png" alt="The Ariadne window: tabs on top, the path underlined by a red thread, places and drives on the left, and a list of files" width="780">
@@ -31,15 +31,28 @@ shows the way you came: click any part of the path to go back there.
 | `Enter` / `Backspace` | Open / one folder up |
 | `Alt+←` `Alt+→`, side buttons of the mouse | Back and forward |
 | `Ctrl+T` `Ctrl+W` `Ctrl+Tab`, middle click on a folder | Tabs |
+| `Ctrl+Shift+T` | Bring back the tab that was closed last |
 | Any letter | Jump to the next name that starts with it |
 | `Ctrl+F` | Filter this folder while typing. `Enter` searches everything below it |
 | `Ctrl+L` | Type a path. `Tab` completes it, and the name of a program starts it |
 | `F2` `Del` `Shift+Del` `Ctrl+Shift+N` | Rename, recycle, delete for good, new folder |
 | `Ctrl+X` `Ctrl+C` `Ctrl+V`, dragging | Move and copy, also from and to other programs |
-| `Ctrl+Z` | Undo renaming, moving, copying, creating and recycling |
+| `Ctrl+Z` | Undo renaming, moving, copying, unpacking, creating and recycling |
+| `Ctrl+Y`, `Ctrl+Shift+Z` | Do it again after all |
 | `Ctrl+Shift+C` | Copy the path |
 | `Ctrl+H` | Hidden files |
 | `Alt+Enter` | Properties |
+
+`F2` with several files selected gives all of them one name and a number: `Holiday (1).jpg`,
+`Holiday (2).jpg`. One `Ctrl+Z` brings all the old names back.
+
+A right click on a folder pins it to the sidebar. Pinned folders can be dragged into another order.
+
+ZIP files open like folders, also those inside other ZIP files. Search in them, open a file, or copy
+and drag files out of them. **Unpack everything** puts it all into a new folder next to the ZIP file.
+
+The menu `…` has a column for the date of creation, and Ariadne can remember the sorting and the tabs
+until the next time. All of that is off until you turn it on.
 
 A search takes several words in any order, and `*` and `?`: `invoice 2026 *.pdf`. The first one in
 a place reads every folder below it. From then on Windows can say which folders have changed, and
@@ -77,6 +90,14 @@ From pressing `Enter` until all results are on display:
 
 For that, Ariadne keeps a list of the names it has seen, about 60 MB for a million of them.
 
+Unpacking a ZIP file, against the part of Windows that the Explorer uses for it. Median of three
+rounds, taking turns:
+
+| ZIP file | Ariadne | Windows |
+| --- | --- | --- |
+| 1,000 small files, 4 MB | 0.38 s | 12.9 s |
+| 6 large files, 150 MB | 0.13 s | 1.3 s |
+
 There is not much left to gain when opening a folder: on this PC, a window with nothing in it is
 there less than 10 ms earlier. [How it gets there](docs/internals.md)
 
@@ -85,6 +106,8 @@ there less than 10 ms earlier. [How it gets there](docs/internals.md)
 - There is one view, the list. It has no thumbnails.
 - The control panel, phones and other places that are not on a disk open in the Windows Explorer.
   So does the recycle bin on the desktop, because that belongs to Windows.
+- ZIP files can be read and unpacked, but not changed or created. Other archives, such as 7z and RAR,
+  open in the program you have for them.
 - Files in the recycle bin can be restored and deleted, but not dragged out of it.
 - Windows' own open and save dialogs are not replaced.
 - When another program shows a file in its folder, the folder opens in Ariadne, but the file is not

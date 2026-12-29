@@ -50,13 +50,13 @@ fn time<T>(what: &str, runs: usize, mut work: impl FnMut() -> T) {
 fn speed() {
     let folder = std::env::var_os("ARIADNE_FOLDER")
         .map_or_else(|| PathBuf::from(r"C:\Windows\System32"), PathBuf::from);
-    let raw = Listing::read(&folder).unwrap();
-    let mut listing = Listing::read(&folder).unwrap();
+    let raw = Listing::read(&folder, false).unwrap();
+    let mut listing = Listing::read(&folder, false).unwrap();
     sort::by_name(&mut listing);
     let all: Vec<u32> = (0..listing.entries.len() as u32).collect();
     println!("\n{} entries in {}", all.len(), folder.display());
 
-    time("read", RUNS, || Listing::read(&folder).unwrap());
+    time("read", RUNS, || Listing::read(&folder, false).unwrap());
     let mut copies: Vec<Listing> = (0..RUNS).map(|_| raw.clone()).collect();
     time("sort by name, from scratch", RUNS, || {
         let mut listing = copies.pop().unwrap();

@@ -35,9 +35,9 @@ pub enum Event {
     Drives(Vec<Drive>),
     /// Copying, moving, deleting or renaming is over.
     Finished(ops::Outcome),
-    /// Files were handed to their programs.
-    Opened,
-    /// A link turned out to lead to a folder.
+    /// Files were handed to their programs, or this went wrong before.
+    Opened(Option<String>),
+    /// A link turned out to lead to a folder, or there was a ZIP file in another one.
     Go(PathBuf),
 }
 

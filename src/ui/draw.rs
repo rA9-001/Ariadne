@@ -13,7 +13,7 @@ use crate::{
     gfx::{Align, Canvas, Color, Font, Rect},
     icons::{self, Icons},
     loc::{Key, t, tf},
-    places::{COMPUTER, Drive, RECYCLE_BIN, parent},
+    places::{COMPUTER, Drive, RECYCLE_BIN, parent, title},
     sort::Column,
 };
 use windows::Win32::{Graphics::Gdi::HDC, UI::WindowsAndMessaging::IsZoomed};
@@ -34,6 +34,8 @@ mod sign {
     pub const COMPUTER: u16 = 0xE977;
     pub const BIN: u16 = 0xE74D;
     pub const UNDO: u16 = 0xE7A7;
+    pub const UNPACK: u16 = 0xE8DE;
+    pub const FOLDER: u16 = 0xE8B7;
     pub const DISK: u16 = 0xEDA2;
     pub const STICK: u16 = 0xE88E;
     pub const NETWORK: u16 = 0xE8CE;
@@ -299,6 +301,9 @@ impl App {
         for (i, known) in self.known.iter().enumerate() {
             self.draw_place(c, Hit::Known(i), known.glyph, t(known.name), &known.path);
         }
+        for (i, pin) in self.settings.pins.iter().enumerate() {
+            self.draw_place(c, Hit::Pin(i), sign::FOLDER, &title(pin), pin);
+        }
         for (i, drive) in self.drives.iter().enumerate() {
             let (title, glyph) = (drive.title(), sign_of(drive));
             self.draw_place(c, Hit::Drive(i), glyph, &title, &drive.root);
@@ -359,11 +364,16 @@ impl App {
     fn draw_tools(&self, c: &mut Canvas) {
         let theme = self.theme;
         let view = &self.tab().view;
+        let readable = self.tab().error.is_none();
         for (hit, glyph, name, usable) in [
             (Hit::Restore, sign::UNDO, Key::Restore, view.count() > 0),
             (Hit::EmptyBin, sign::BIN, Key::EmptyBin, view.len() > 0),
+            (Hit::Unpack, sign::UNPACK, Key::UnpackAll, readable),
         ] {
             let mut area = self.area(hit);
+            if area.is_empty() {
+                continue;
+            }
             let hot = usable && self.is_hot(hit);
             c.round(area, self.px(5), if hot { theme.line } else { theme.field });
             let color = if usable { theme.text } else { theme.faint };
@@ -479,6 +489,7 @@ impl App {
                 Column::Name => Key::ColumnName,
                 Column::Modified if self.tab().shows_bin() => Key::ColumnDeleted,
                 Column::Modified => Key::ColumnModified,
+                Column::Created => Key::ColumnCreated,
                 Column::Kind if folder => Key::ColumnFolder,
                 Column::Kind => Key::ColumnKind,
                 Column::Size => Key::ColumnSize,
@@ -582,7 +593,7 @@ impl App {
         let pale = cut || entry.is_hidden();
         let mut name = cell(0);
         let picture = name.cut_left(small).middle(small, small);
-        let key = Icons::key(&tab.listing, index);
+        let key = Icons::key(&tab.listing, index, tab.shows_archive());
         if let Some(image) = icons.image(&key) {
             c.image(image, picture.l, picture.t, if pale { 110 } else { 255 });
         }
@@ -607,16 +618,20 @@ impl App {
             format::date(entry.modified, date);
             small(c, date, cell(1), Align::Left);
         }
+        if !columns[2].1.is_empty() {
+            format::date(tab.listing.created(index), date);
+            small(c, date, cell(2), Align::Left);
+        }
         if tab.search.is_some() || tab.shows_bin() {
             let folder = tab.listing.folder(entry);
             let below = folder.strip_prefix(&tab.path).unwrap_or(folder);
-            small(c, &wide(&below.to_string_lossy()), cell(2), Align::Left);
+            small(c, &wide(&below.to_string_lossy()), cell(3), Align::Left);
         } else if let Some(kind) = icons.kind(&key) {
-            small(c, kind, cell(2), Align::Left);
+            small(c, kind, cell(3), Align::Left);
         }
         // Of a deleted folder, it is known how much is in it.
         if !entry.is_folder() || tab.shows_bin() {
-            small(c, &wide(&format::size(entry.size)), cell(3), Align::Right);
+            small(c, &wide(&format::size(entry.size)), cell(4), Align::Right);
         }
     }
 

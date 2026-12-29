@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod archive;
 mod clipboard;
 mod drag;
 mod event;
@@ -24,9 +25,11 @@ mod speed;
 mod takeover;
 mod theme;
 mod ui;
+mod unpack;
 mod walk;
 mod wipe;
 
+use places::Place;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -44,8 +47,7 @@ fn main() {
         "--remove" => return takeover.turn_off(),
         _ => {}
     }
-    let (folder, select) = target(&argument).unwrap_or((places::COMPUTER.into(), None));
-    ui::run(folder, select, settings);
+    ui::run(target(&argument), settings);
 }
 
 /// The folder to open, and what to select in it.
@@ -61,7 +63,7 @@ fn target(argument: &str) -> Option<(PathBuf, Option<PathBuf>)> {
         return None;
     }
     let path = clean(&std::env::current_dir().unwrap_or_default(), path);
-    if !select && !path.is_file() {
+    if !select && (!path.is_file() || Place::of(&path) == Place::Archive) {
         return Some((path, None));
     }
     Some((path.parent()?.to_path_buf(), Some(path)))
@@ -95,8 +97,10 @@ fn expand(text: &str) -> String {
 
 /// What Windows says about an error, without the number Rust adds.
 fn explain(error: &io::Error) -> String {
-    let code = error.raw_os_error().unwrap_or_default() as u32;
-    let known = windows::Win32::Foundation::WIN32_ERROR(code)
+    let Some(code) = error.raw_os_error() else {
+        return error.to_string();
+    };
+    let known = windows::Win32::Foundation::WIN32_ERROR(code as u32)
         .to_hresult()
         .message();
     if known.is_empty() {

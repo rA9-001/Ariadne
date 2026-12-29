@@ -61,6 +61,7 @@ pub struct Raw<'a> {
     pub attributes: u32,
     pub size: u64,
     pub modified: i64,
+    pub created: i64,
     /// The number of the file on its drive. Only there if it was asked for.
     pub id: u64,
     tag: u32,
@@ -73,6 +74,7 @@ impl<'a> Raw<'a> {
             attributes,
             size,
             modified,
+            created: 0,
             id: 0,
             tag: 0,
         }
@@ -200,6 +202,7 @@ pub fn read(
                 attributes: info.FileAttributes,
                 size: info.EndOfFile as u64,
                 modified: info.LastWriteTime,
+                created: info.CreationTime,
                 id,
                 tag: info.EaSize,
             });
@@ -255,6 +258,8 @@ pub struct Listing {
     places: Paths,
     names: Vec<u16>,
     pub entries: Vec<Entry>,
+    /// When each entry was created, if anybody wants to know.
+    created: Vec<i64>,
 }
 
 impl Listing {
@@ -264,15 +269,20 @@ impl Listing {
         listing
     }
 
-    pub fn read(folder: &Path) -> io::Result<Self> {
+    /// `created` says whether it matters when the files were created.
+    pub fn read(folder: &Path, created: bool) -> io::Result<Self> {
         let mut listing = Self::new(folder.to_path_buf());
         read(&open(folder)?, false, &mut buffer(), |raw| {
             if !raw.is_dots() {
-                listing.push(raw)
+                listing.push(raw);
+                if created {
+                    listing.created.push(raw.created);
+                }
             }
         })?;
         // Room for twice as many was made on the way.
         listing.names.shrink_to_fit();
+        listing.created.shrink_to_fit();
         Ok(listing)
     }
 
@@ -355,13 +365,20 @@ impl Listing {
     pub fn arrange(&mut self, order: impl ExactSizeIterator<Item = u32>) {
         let mut names = Vec::with_capacity(self.names.len());
         let mut entries = Vec::with_capacity(order.len());
+        let mut created = Vec::with_capacity(self.created.len());
         for index in order {
+            created.extend(self.created.get(index as usize));
             let entry = self.entries[index as usize];
             let name = names.len() as u32;
             names.extend_from_slice(self.name(&entry));
             entries.push(Entry { name, ..entry });
         }
-        (self.names, self.entries) = (names, entries);
+        (self.names, self.entries, self.created) = (names, entries, created);
+    }
+
+    /// When an entry was created, or 0 if nobody asked.
+    pub fn created(&self, index: usize) -> i64 {
+        self.created.get(index).copied().unwrap_or(0)
     }
 
     /// Which entry the letter at `place` of the text belongs to. That is not one before `first`.
@@ -469,12 +486,16 @@ mod tests {
             .unwrap();
         }
         fs::write(folder.join(".gitignore"), "x").unwrap();
-        let listing = Listing::read(&folder).unwrap();
+        let mut listing = Listing::read(&folder, true).unwrap();
+        crate::sort::by_name(&mut listing);
         assert_eq!(listing.entries.len(), 2002);
+        assert_eq!(Listing::read(&folder, false).unwrap().created(0), 0);
         for (index, entry) in listing.entries.iter().enumerate() {
             let real = fs::metadata(listing.path(index)).unwrap();
             assert_eq!(entry.is_folder(), real.is_dir());
             assert!(real.is_dir() || entry.size == real.len());
+            use std::os::windows::fs::MetadataExt;
+            assert_eq!(listing.created(index) as u64, real.creation_time());
             assert_eq!(listing.find(&listing.path(index)), Some(index));
         }
         let index = listing.find(&folder.join("file number 3.tar.gz")).unwrap();
@@ -486,7 +507,7 @@ mod tests {
         let dotted = &listing.entries[listing.find(&folder.join(".gitignore")).unwrap()];
         assert_eq!(listing.stem(dotted), ".gitignore".len());
         fs::remove_dir_all(&folder).unwrap();
-        assert!(Listing::read(&folder).is_err());
+        assert!(Listing::read(&folder, false).is_err());
     }
 
     #[test]

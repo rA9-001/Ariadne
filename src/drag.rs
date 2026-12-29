@@ -1,6 +1,6 @@
 //! Dragging files out of the window, and dropping files into it.
 
-use crate::{clipboard, ops::Job, shell, ui};
+use crate::{clipboard, ops::Job, shell, ui, unpack::Loan};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -10,9 +10,11 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::ScreenToClient,
         System::{Com::*, Ole::*, SystemServices::*},
-        UI::Shell::{CLSID_DragDropHelper, HDROP, IDropTargetHelper, SHDoDragDrop},
+        UI::Shell::{
+            CLSID_DragDropHelper, HDROP, IDropTargetHelper, SHCreateDataObject, SHDoDragDrop,
+        },
     },
-    core::{Ref, Result},
+    core::{BOOL, HRESULT, Ref, Result},
 };
 use windows_core::implement;
 
@@ -23,6 +25,9 @@ thread_local! {
 
 /// Drags files until the mouse button is released. Other programs see ordinary files.
 pub fn start(window: HWND, paths: &[PathBuf]) {
+    if crate::places::Place::of(&paths[0]) == crate::places::Place::Archive {
+        return start_packed(window, paths);
+    }
     let Ok(data) = shell::data_object(paths) else {
         return;
     };
@@ -31,6 +36,85 @@ pub fn start(window: HWND, paths: &[PathBuf]) {
     // Windows adds the picture under the mouse.
     let _ = unsafe { SHDoDragDrop(Some(window), &data, None, effects) };
     OWN.set(false);
+}
+
+/// The same for files in a ZIP file. Other programs are told where the files will be, and those are
+/// unpacked in the moment the mouse button is released.
+fn start_packed(window: HWND, paths: &[PathBuf]) {
+    let Ok(loan) = Loan::new(paths) else {
+        return;
+    };
+    let Ok(data) = packed_object(paths, &loan) else {
+        return loan.cancel();
+    };
+    let source: IDropSource = Source {
+        loan,
+        effect: Cell::default(),
+        is_own_window: ui::is_under_mouse,
+    }
+    .into();
+    let _ = unsafe { SHDoDragDrop(Some(window), &data, &source, DROPEFFECT_COPY) };
+}
+
+fn packed_object(paths: &[PathBuf], loan: &Loan) -> Result<IDataObject> {
+    let data = unsafe { SHCreateDataObject(None, None, None::<&IDataObject>)? };
+    put(&data, clipboard::packed_format() as u16, paths)?;
+    put(&data, CF_HDROP.0, &loan.paths())?;
+    Ok(data)
+}
+
+fn put(data: &IDataObject, format: u16, paths: &[PathBuf]) -> Result<()> {
+    let medium = STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as u32,
+        u: STGMEDIUM_0 {
+            hGlobal: clipboard::memory(&clipboard::drop_files(paths))?,
+        },
+        ..Default::default()
+    };
+    let format = FORMATETC {
+        cfFormat: format,
+        ..FILES
+    };
+    // The memory belongs to the object from here on.
+    unsafe { data.SetData(&format, &medium, true) }
+}
+
+/// Decides when a drag of packed files is over.
+#[implement(IDropSource)]
+struct Source {
+    loan: Loan,
+    /// What dropping would do where the mouse is.
+    effect: Cell<DROPEFFECT>,
+    is_own_window: fn() -> bool,
+}
+
+impl IDropSource_Impl for Source_Impl {
+    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        let held = keys.0 & (MK_LBUTTON.0 | MK_RBUTTON.0) != 0;
+        if !escape.as_bool() && held {
+            return S_OK;
+        }
+        let wanted = !escape.as_bool() && self.effect.get() != DROPEFFECT_NONE;
+        // Ariadne takes them out of the ZIP file itself.
+        let own = wanted && (self.is_own_window)();
+        if wanted && !own {
+            match self.loan.unpack() {
+                Ok(()) => return DRAGDROP_S_DROP,
+                Err(error) => error.iter().for_each(|error| ui::complain(error)),
+            }
+        }
+        self.loan.cancel();
+        if own {
+            DRAGDROP_S_DROP
+        } else {
+            DRAGDROP_S_CANCEL
+        }
+    }
+
+    fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
+        self.effect.set(effect);
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
 }
 
 /// Where files can be dropped.
@@ -70,8 +154,12 @@ const FILES: FORMATETC = FORMATETC {
 };
 
 fn files(data: &IDataObject) -> Vec<PathBuf> {
+    let packed = FORMATETC {
+        cfFormat: clipboard::packed_format() as u16,
+        ..FILES
+    };
     unsafe {
-        let Ok(mut medium) = data.GetData(&FILES) else {
+        let Ok(mut medium) = data.GetData(&packed).or_else(|_| data.GetData(&FILES)) else {
             return Vec::new();
         };
         let paths = clipboard::paths(HDROP(medium.u.hGlobal.0));
@@ -271,5 +359,77 @@ mod tests {
         assert_eq!(to(r"C:\x", MK_CONTROL | MK_SHIFT), DROPEFFECT_LINK);
         let only_copy = effect(&files, none, Path::new(r"C:\x"), DROPEFFECT_COPY);
         assert_eq!(only_copy, DROPEFFECT_COPY);
+    }
+
+    #[test]
+    fn packed_files_can_be_dropped_into_other_programs() {
+        let _ = unsafe { OleInitialize(None) };
+        let root = crate::listing::long(std::env::temp_dir()).join("ariadne-drag");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("to")).unwrap();
+        let file = root.join("x.zip");
+        let zip = crate::archive::tests::zip(&[("a.txt", "a"), ("sub/b.txt", "b")]);
+        std::fs::write(&file, zip).unwrap();
+        let paths = [file.join("a.txt"), file.join("sub")];
+
+        let drag = |escape: bool| {
+            let loan = Loan::new(&paths).unwrap();
+            let there = loan.paths();
+            let data = packed_object(&paths, &loan).unwrap();
+            // Ariadne sees where they really are.
+            assert_eq!(files(&data), paths);
+            let source: IDropSource = Source {
+                loan,
+                effect: Cell::default(),
+                is_own_window: || false,
+            }
+            .into();
+            // The Windows Explorer is the other program.
+            let to = shell::folder(&root.join("to")).unwrap();
+            let at = POINTL::default();
+            let mut effect = DROPEFFECT_COPY;
+            unsafe {
+                let target: IDropTarget = to.CreateViewObject(HWND::default()).unwrap();
+                target
+                    .DragEnter(&data, MK_LBUTTON, at, &mut effect)
+                    .unwrap();
+                assert_eq!(effect, DROPEFFECT_COPY);
+                assert_eq!(source.GiveFeedback(effect), DRAGDROP_S_USEDEFAULTCURSORS);
+                assert_eq!(source.QueryContinueDrag(false, MK_LBUTTON), S_OK);
+                assert!(!there[0].exists());
+                let answer = source.QueryContinueDrag(escape, MODIFIERKEYS_FLAGS(0));
+                if escape {
+                    assert_eq!(answer, DRAGDROP_S_CANCEL);
+                    target.DragLeave().unwrap();
+                    assert!(!there[0].parent().unwrap().exists());
+                } else {
+                    assert_eq!(answer, DRAGDROP_S_DROP);
+                    let mut effect = DROPEFFECT_COPY;
+                    let none = MODIFIERKEYS_FLAGS(0);
+                    target.Drop(&data, none, at, &mut effect).unwrap();
+                }
+            }
+            there
+        };
+        drag(true);
+        assert_eq!(std::fs::read_dir(root.join("to")).unwrap().count(), 0);
+        let there = drag(false);
+        let copy = root.join("to").join("sub").join("b.txt");
+        // The Explorer may do it in the background, with messages to this thread.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !copy.exists() && std::time::Instant::now() < end {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let mut message = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "b");
+        assert_eq!(std::fs::read_to_string(root.join("to/a.txt")).unwrap(), "a");
+        std::fs::remove_dir_all(there[0].parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -2,6 +2,7 @@
 
 use super::view::View;
 use crate::{
+    archive,
     folder::Folder,
     listing::Listing,
     places::{self, Place},
@@ -21,9 +22,12 @@ pub struct Visit {
 #[derive(Default)]
 pub struct Tab {
     pub path: PathBuf,
+    /// What that path leads to.
+    place: Place,
     pub listing: Listing,
     pub view: View,
-    sort: Sort,
+    /// The order of files. What the tab shows can have another one: see `sort`.
+    pub order: Sort,
     /// The recycle bin has an order of its own.
     bin_sort: Sort,
     pub back: Vec<Visit>,
@@ -49,9 +53,11 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, order: Sort) -> Self {
         Self {
+            place: Place::of(&path),
             path,
+            order,
             loading: true,
             // What was deleted by mistake was usually deleted just now.
             bin_sort: Sort {
@@ -63,33 +69,59 @@ impl Tab {
     }
 
     pub fn place(&self) -> Place {
-        Place::of(&self.path)
+        self.place
     }
 
     /// The folder in which something can be created.
     pub fn target(&self) -> Option<&Path> {
-        (self.place() == Place::Folder).then_some(&self.path)
+        (self.place == Place::Folder).then_some(&self.path)
     }
 
-    /// Whether the list shows files where they really are, and not drives or deleted files.
+    /// The path, if it is one that people write.
+    pub fn address(&self) -> Option<&Path> {
+        matches!(self.place, Place::Folder | Place::Archive).then_some(&self.path)
+    }
+
+    /// Whether the list shows files where they really are, and not drives, deleted or packed files.
     pub fn has_files(&self) -> bool {
-        self.place() == Place::Folder || self.search.is_some()
+        match self.place {
+            Place::Folder => true,
+            Place::Computer => self.search.is_some(),
+            Place::RecycleBin | Place::Archive => false,
+        }
+    }
+
+    /// Whether what is selected can be copied or dragged somewhere else.
+    pub fn can_be_copied(&self) -> bool {
+        self.has_files() || self.shows_archive()
     }
 
     pub fn shows_drives(&self) -> bool {
-        self.place() == Place::Computer && self.search.is_none()
+        self.place == Place::Computer && self.search.is_none()
     }
 
     pub fn shows_bin(&self) -> bool {
-        self.place() == Place::RecycleBin
+        self.place == Place::RecycleBin
+    }
+
+    pub fn shows_archive(&self) -> bool {
+        self.place == Place::Archive
+    }
+
+    /// Whether an entry is something that Ariadne shows itself.
+    pub fn opens_here(&self, index: usize) -> bool {
+        let entry = &self.listing.entries[index];
+        // A ZIP file in another one has to be unpacked before.
+        let archive = || self.has_files() && archive::has_ending(&self.listing.path(index));
+        !self.shows_bin() && (entry.is_folder() || archive())
     }
 
     pub fn sort(&self) -> Sort {
-        match self.place() {
+        match self.place {
             Place::RecycleBin => self.bin_sort,
             // The drives have their letters.
             Place::Computer if self.search.is_none() => Sort::default(),
-            _ => self.sort,
+            _ => self.order,
         }
     }
 
@@ -98,10 +130,11 @@ impl Tab {
         let sort = if self.shows_bin() {
             &mut self.bin_sort
         } else {
-            &mut self.sort
+            &mut self.order
         };
         // What is new and what is large is what people look for first.
-        let descending = matches!(column, Column::Modified | Column::Size);
+        use Column::*;
+        let descending = matches!(column, Modified | Created | Size);
         sort.descending = if sort.by == column {
             !sort.descending
         } else {
@@ -155,13 +188,23 @@ impl Tab {
             return false;
         };
         to.push(now);
-        self.enter(visit.path);
-        self.wanted = visit.focus.into_iter().collect();
-        self.wanted_top = Some(visit.top);
+        self.come_back(visit);
         true
     }
 
+    fn come_back(&mut self, visit: Visit) {
+        self.enter(visit.path);
+        self.wanted = visit.focus.into_iter().collect();
+        self.wanted_top = Some(visit.top);
+    }
+
+    /// Lets go of everything that can be read again, for as long as the tab is closed.
+    pub fn rest(&mut self) {
+        self.come_back(self.visit());
+    }
+
     fn enter(&mut self, path: PathBuf) {
+        self.place = Place::of(&path);
         self.path = path;
         self.loading = true;
         self.query.clear();
@@ -310,7 +353,7 @@ mod tests {
     use super::*;
 
     fn tab(names: &[&str]) -> Tab {
-        let mut tab = Tab::new(PathBuf::from(r"C:\a\b"));
+        let mut tab = Tab::new(PathBuf::from(r"C:\a\b"), Sort::default());
         fill(&mut tab, names);
         tab
     }
@@ -357,6 +400,23 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_tab_comes_back_the_way_it_was() {
+        let mut tab = tab(&["x", "y", "z"]);
+        tab.go(PathBuf::from(r"C:\a\b\c"));
+        fill(&mut tab, &["1", "2", "3"]);
+        tab.sort_by(Column::Size);
+        tab.view.select(1, super::super::view::How::Alone);
+        tab.view.top = 5;
+        tab.rest();
+        assert!(tab.loading && tab.listing.entries.is_empty());
+        fill(&mut tab, &["1", "2", "3"]);
+        assert_eq!((focused(&tab).as_str(), tab.view.top), ("2", 5));
+        assert_eq!(tab.sort().by, Column::Size);
+        assert!(tab.step(true));
+        assert_eq!(tab.path, PathBuf::from(r"C:\a\b"));
+    }
+
+    #[test]
     fn above_a_drive_are_all_drives_and_the_one_you_came_from_is_selected() {
         let drive = |root: &str, name: &str| places::Drive {
             root: root.into(),
@@ -366,7 +426,7 @@ mod tests {
             total: 2,
         };
         let drives = [drive(r"C:\", "Zebra"), drive(r"D:\", "Ant")];
-        let mut tab = Tab::new(PathBuf::from(r"D:\"));
+        let mut tab = Tab::new(PathBuf::from(r"D:\"), Sort::default());
         assert!(tab.has_files() && tab.target().is_some());
         tab.sort_by(Column::Size);
         tab.go(places::parent(&tab.path).unwrap());
@@ -384,7 +444,7 @@ mod tests {
 
     #[test]
     fn the_recycle_bin_shows_hidden_files_and_begins_with_the_latest() {
-        let mut tab = Tab::new(places::RECYCLE_BIN.into());
+        let mut tab = Tab::new(places::RECYCLE_BIN.into(), Sort::default());
         let mut listing = Listing::default();
         for (i, name) in ["old", "new", "old"].iter().enumerate() {
             let name: Vec<u16> = name.encode_utf16().collect();

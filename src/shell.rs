@@ -1,6 +1,11 @@
 //! Everything that belongs to the shell of Windows: opening files and its context menus.
 
-use crate::event::{Event, Post};
+use crate::{
+    archive,
+    event::{Event, Post},
+    places::Place,
+    unpack::Loan,
+};
 use std::{
     cell::RefCell,
     ffi::OsString,
@@ -58,25 +63,47 @@ pub fn folder(path: &Path) -> Result<IShellFolder> {
     }
 }
 
-/// Opens files with the programs that belong to them. A link to a folder comes back as an event.
+/// Opens files with the programs that belong to them. What Ariadne can show itself, such as the
+/// folder behind a link, comes back as an event.
 pub fn open(paths: Vec<PathBuf>, post: Post) {
     thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        for path in paths {
+        let mut error = None;
+        for mut path in paths {
+            let is_packed = Place::of(&path) == Place::Archive;
+            if is_packed {
+                match lend(&path) {
+                    Ok(file) => path = file,
+                    Err(what) => {
+                        error = error.or(what);
+                        continue;
+                    }
+                }
+            }
             let is_link = path
                 .extension()
                 .is_some_and(|kind| kind.eq_ignore_ascii_case("lnk"));
-            match is_link
-                .then(|| link_target(&path))
-                .flatten()
-                .filter(|target| target.is_dir())
-            {
+            let shown = |target: &PathBuf| target.is_dir() || archive::split(target).is_some();
+            let target = is_link.then(|| link_target(&path)).flatten();
+            let target = target.or_else(|| is_packed.then(|| path.clone()));
+            match target.filter(shown) {
                 Some(target) => post.send(Event::Go(target)),
                 None => drop(run(&HSTRING::from(path.as_path()), None, path.parent())),
             }
         }
-        post.send(Event::Opened);
+        post.send(Event::Opened(error));
     });
+}
+
+/// Unpacks a file so that its program can open it. Whatever is changed in there would be lost, so
+/// it cannot be changed.
+fn lend(path: &PathBuf) -> std::result::Result<PathBuf, Option<String>> {
+    let loan = Loan::new(std::slice::from_ref(path));
+    let loan = loan.map_err(|error| Some(crate::explain(&error)))?;
+    loan.unpack()?;
+    let file = loan.paths().remove(0);
+    let _ = unsafe { SetFileAttributesW(&HSTRING::from(file.as_path()), FILE_ATTRIBUTE_READONLY) };
+    Ok(file)
 }
 
 /// Starts whatever Windows makes of a text: a program, a document, an address.

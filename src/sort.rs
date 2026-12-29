@@ -27,6 +27,7 @@ pub enum Column {
     #[default]
     Name,
     Modified,
+    Created,
     /// The type, or the folder in search results.
     Kind,
     Size,
@@ -213,6 +214,7 @@ pub fn sort(listing: &Listing, order: &mut [u32], sort: Sort) {
             Column::Name => index as u64,
             // Negative times do not exist, but nothing goes wrong with them either.
             Column::Modified => entry(index).modified as u64 ^ 1 << 63,
+            Column::Created => listing.created(index as usize) as u64 ^ 1 << 63,
             Column::Size => entry(index).size,
             Column::Kind => kinds[index as usize],
         };
@@ -486,7 +488,8 @@ mod tests {
             listing.push_folder(Path::new(&format!("folder {i}")));
         }
         by_name(&mut listing);
-        for by in [Column::Name, Column::Modified, Column::Kind, Column::Size] {
+        use Column::*;
+        for by in [Name, Modified, Created, Kind, Size] {
             for descending in [false, true] {
                 let mut order: Vec<u32> = (0..100).collect();
                 sort(&listing, &mut order, Sort { by, descending });

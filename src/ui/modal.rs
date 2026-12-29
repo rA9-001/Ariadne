@@ -3,10 +3,11 @@
 
 use super::{input::is_held, with};
 use crate::{
-    clipboard, drag, format,
+    archive, clipboard, drag, format,
     loc::{self, Key, Language, t, tf},
     ops::Job,
-    places,
+    places::{self, Place},
+    settings::{Settings, Tabs},
     shell::{self, Chosen, Entry, Target},
     takeover::Takeover,
 };
@@ -31,6 +32,8 @@ pub enum Later {
     BinMenu(POINT),
     /// The menu for what is in it.
     DeletedMenu(POINT),
+    /// The menu for what is in a ZIP file.
+    PackedMenu(POINT),
     EmptyBin,
     /// Asks before these files in the recycle bin are gone for good. The second list says where
     /// they were.
@@ -72,6 +75,10 @@ pub fn run(later: Later) {
             deleted_menu(window, at);
             Ok(())
         }
+        Later::PackedMenu(at) => {
+            packed_menu(window, at);
+            Ok(())
+        }
         Later::EmptyBin => {
             empty_bin(window);
             Ok(())
@@ -111,52 +118,96 @@ pub fn run(later: Later) {
     }
 }
 
+/// The entries for these texts.
+fn entries(keys: &[Key]) -> Vec<Entry<'static>> {
+    keys.iter().map(|&key| Entry::new(t(key))).collect()
+}
+
 fn file_menu(window: HWND, at: POINT) -> windows::core::Result<()> {
-    let Some((paths, folder, results)) = with(|app| {
+    let Some((paths, keys)) = with(|app| {
         let tab = app.tab();
-        let mut entries = tab
-            .view
-            .selection()
-            .map(|entry| &tab.listing.entries[entry]);
-        let folder = tab.view.count() == 1 && entries.all(|entry| entry.is_folder());
-        (tab.selection(), folder, tab.search.is_some())
+        let paths = tab.selection();
+        let mut keys = Vec::new();
+        let selected = |test: &dyn Fn(usize) -> bool| tab.view.selection().all(test);
+        if paths.len() == 1 && selected(&|i| tab.opens_here(i)) {
+            keys.push(Key::OpenInNewTab);
+            keys.extend(app.pinning(&paths[0]));
+        }
+        let is_archive = |i: usize| {
+            !tab.listing.entries[i].is_folder() && archive::has_ending(&tab.listing.path(i))
+        };
+        keys.extend(selected(&is_archive).then_some(Key::Unpack));
+        keys.extend(tab.search.is_some().then_some(Key::OpenContaining));
+        keys.push(Key::CopyPath);
+        (paths, keys)
     }) else {
         return Ok(());
     };
     if paths.is_empty() {
         return Ok(());
     }
-    let (new_tab, containing) = (t(Key::OpenInNewTab), t(Key::OpenContaining));
-    let mut entries = vec![Entry::new(t(Key::CopyPath))];
-    if results {
-        entries.insert(0, Entry::new(containing));
-    }
-    if folder {
-        entries.insert(0, Entry::new(new_tab));
-    }
-    let chosen = shell::menu(window, at, Target::Files(paths.clone()), &entries)?;
-    let text = if let Chosen::Own(i) = &chosen {
-        entries[*i].text
-    } else {
-        ""
-    };
+    let chosen = shell::menu(window, at, Target::Files(paths.clone()), &entries(&keys))?;
+    let first = paths[0].clone();
     with(|app| match chosen {
-        Chosen::Own(_) if text == new_tab => app.open_tab(paths[0].clone(), true),
-        Chosen::Own(_) if text == containing => app.reveal_file(paths[0].clone()),
-        Chosen::Own(_) => app.copy_paths(&paths),
+        Chosen::Own(i) => match keys[i] {
+            Key::OpenInNewTab => app.open_tab(first, true),
+            Key::OpenContaining => app.reveal_file(first),
+            Key::Unpack => paths
+                .into_iter()
+                .map(Job::Unpack)
+                .for_each(|job| app.start(job)),
+            key @ (Key::Pin | Key::Unpin) => app.pin(first, key == Key::Pin),
+            _ => app.copy_paths(&paths),
+        },
         Chosen::Verb(verb) => match verb.as_str() {
             "open" => app.open(),
-            "opennewwindow" => app.later.push(Later::NewWindow(paths[0].clone())),
+            "opennewwindow" => app.later.push(Later::NewWindow(first)),
             "rename" => app.rename(),
             "cut" => app.copy(true),
             "copy" => app.copy(false),
             "delete" => app.delete(is_held(VK_SHIFT)),
             // Into the folder that was clicked, not into the one it is in.
-            _ => app.later.push(Later::ShellPaste(paths[0].clone())),
+            _ => app.later.push(Later::ShellPaste(first)),
         },
         Chosen::Done | Chosen::Nothing => {}
     });
     Ok(())
+}
+
+fn packed_menu(window: HWND, at: POINT) {
+    let Some((paths, keys)) = with(|app| {
+        let tab = app.tab();
+        let paths = tab.selection();
+        let keys = if paths.is_empty() {
+            vec![Key::UnpackAll, Key::CopyPath]
+        } else {
+            let mut keys = vec![Key::Open];
+            let mut selected = tab.view.selection();
+            if paths.len() == 1 && selected.all(|i| tab.opens_here(i)) {
+                keys.push(Key::OpenInNewTab);
+            }
+            keys.extend(tab.search.is_some().then_some(Key::OpenContaining));
+            keys.extend([Key::Copy, Key::CopyPath]);
+            keys
+        };
+        (paths, keys)
+    }) else {
+        return;
+    };
+    let chosen = shell::own_menu(window, at, &entries(&keys));
+    with(|app| {
+        let first = || paths[0].clone();
+        match chosen.map(|i| keys[i]) {
+            Some(Key::UnpackAll) => app.unpack(),
+            Some(Key::Open) => app.open(),
+            Some(Key::OpenInNewTab) => app.open_tab(first(), true),
+            Some(Key::OpenContaining) => app.reveal_file(first()),
+            Some(Key::Copy) => app.copy(false),
+            Some(_) if paths.is_empty() => app.copy_paths(&[app.tab().path.clone()]),
+            Some(_) => app.copy_paths(&paths),
+            None => {}
+        }
+    });
 }
 
 fn empty_bin(window: HWND) {
@@ -173,9 +224,10 @@ fn sure(window: HWND, title: Key, text: String) -> bool {
 }
 
 fn deleted_menu(window: HWND, at: POINT) {
-    let Some((selected, any, undo)) = with(|app| {
+    let Some((selected, any, undo, redo)) = with(|app| {
         let view = &app.tab().view;
-        (view.count() > 0, view.len() > 0, !app.undo.is_empty())
+        let (undo, redo) = (!app.undo.is_empty(), !app.redo.is_empty());
+        (view.count() > 0, view.len() > 0, undo, redo)
     }) else {
         return;
     };
@@ -189,13 +241,15 @@ fn deleted_menu(window: HWND, at: POINT) {
         entry(Key::DeleteForever, selected, false),
         entry(Key::EmptyBin, any, true),
         entry(Key::Undo, undo, false),
+        entry(Key::Redo, redo, false),
     ];
     let chosen = shell::own_menu(window, at, &entries);
     with(|app| match chosen {
         Some(0) => app.restore(),
         Some(1) => app.delete(true),
         Some(2) => app.later.push(Later::EmptyBin),
-        Some(_) => app.undo(),
+        Some(3) => app.undo(),
+        Some(_) => app.redo(),
         None => {}
     });
 }
@@ -214,22 +268,30 @@ fn purge(window: HWND, places: Vec<PathBuf>, names: &[PathBuf]) {
 }
 
 fn folder_menu(window: HWND, at: POINT) -> windows::core::Result<()> {
-    let Some((path, undo)) = with(|app| (app.tab().path.clone(), !app.undo.is_empty())) else {
+    let Some((path, keys, usable)) = with(|app| {
+        let path = app.tab().path.clone();
+        let mut keys = vec![Key::NewFolder, Key::CopyPath];
+        keys.extend(app.pinning(&path));
+        keys.extend([Key::Undo, Key::Redo]);
+        let (undo, redo) = (!app.undo.is_empty(), !app.redo.is_empty());
+        let usable = move |key: Key| (key != Key::Undo || undo) && (key != Key::Redo || redo);
+        (path, keys, usable)
+    }) else {
         return Ok(());
     };
-    let entries = [
-        Entry::new(t(Key::NewFolder)),
-        Entry::new(t(Key::CopyPath)),
-        Entry {
-            enabled: undo,
-            ..Entry::new(t(Key::Undo))
-        },
-    ];
+    let mut entries = entries(&keys);
+    for (entry, &key) in entries.iter_mut().zip(&keys) {
+        entry.enabled = usable(key);
+    }
     let chosen = shell::menu(window, at, Target::Inside(path.clone()), &entries)?;
     with(|app| match chosen {
-        Chosen::Own(0) => app.new_folder(),
-        Chosen::Own(1) => app.copy_paths(&[path]),
-        Chosen::Own(_) => app.undo(),
+        Chosen::Own(i) => match keys[i] {
+            Key::NewFolder => app.new_folder(),
+            Key::Undo => app.undo(),
+            Key::Redo => app.redo(),
+            key @ (Key::Pin | Key::Unpin) => app.pin(path, key == Key::Pin),
+            _ => app.copy_paths(&[path]),
+        },
         Chosen::Verb(verb) if verb == "paste" => app.paste(),
         // Maybe it was "New", and then there is a file that wants a name.
         Chosen::Done => app.expecting = Some(std::time::Instant::now()),
@@ -239,14 +301,27 @@ fn folder_menu(window: HWND, at: POINT) -> windows::core::Result<()> {
 }
 
 fn place_menu(window: HWND, path: PathBuf, at: POINT) -> windows::core::Result<()> {
-    let entries = [
-        Entry::new(t(Key::OpenInNewTab)),
-        Entry::new(t(Key::CopyPath)),
-    ];
-    let chosen = shell::menu(window, at, Target::Place(path.clone()), &entries)?;
+    let Some(pinning) = with(|app| app.pinning(&path)) else {
+        return Ok(());
+    };
+    let mut keys = vec![Key::OpenInNewTab, Key::CopyPath];
+    keys.extend(pinning);
+    let entries = entries(&keys);
+    let chosen = if Place::of(&path) == Place::Archive {
+        Err(windows::core::Error::empty())
+    } else {
+        shell::menu(window, at, Target::Place(path.clone()), &entries)
+    };
+    // The shell has no menu for a folder in a ZIP file. A folder that is gone, or on a drive that is not there right now, can still be taken out of
+    // the sidebar.
+    let alone = || shell::own_menu(window, at, &entries).map_or(Chosen::Nothing, Chosen::Own);
+    let chosen = chosen.unwrap_or_else(|_| alone());
     with(|app| match chosen {
-        Chosen::Own(0) => app.open_tab(path, true),
-        Chosen::Own(_) => app.copy_paths(&[path]),
+        Chosen::Own(i) => match keys[i] {
+            Key::OpenInNewTab => app.open_tab(path, true),
+            key @ (Key::Pin | Key::Unpin) => app.pin(path, key == Key::Pin),
+            _ => app.copy_paths(&[path]),
+        },
         Chosen::Verb(verb) => match verb.as_str() {
             "open" => app.go(path),
             "opennewwindow" => app.later.push(Later::NewWindow(path)),
@@ -261,40 +336,47 @@ fn place_menu(window: HWND, path: PathBuf, at: POINT) -> windows::core::Result<(
 }
 
 fn app_menu(window: HWND, at: POINT) {
-    let Some(settings) = with(|app| app.settings.clone()) else {
+    let Some((settings, order)) = with(|app| (app.settings.clone(), app.tab().order)) else {
         return;
     };
     let takeover = Takeover::default();
     let is_on = takeover.is_on();
     let about = tf(Key::About, &[env!("CARGO_PKG_VERSION")]);
     let german = settings.language == Language::German;
+    let entry = |text, checked, apart| Entry {
+        checked,
+        apart,
+        ..Entry::new(text)
+    };
     let entries = [
-        Entry {
-            checked: settings.hidden,
-            ..Entry::new(t(Key::ShowHidden))
-        },
-        Entry {
-            checked: is_on,
-            ..Entry::new(t(Key::Default))
-        },
-        Entry {
-            checked: !german,
-            apart: true,
-            ..Entry::new("English")
-        },
-        Entry {
-            checked: german,
-            ..Entry::new("Deutsch")
-        },
-        Entry {
-            apart: true,
-            ..Entry::new(&about)
-        },
+        entry(t(Key::ShowHidden), settings.hidden, false),
+        entry(t(Key::ShowCreated), settings.created, false),
+        entry(t(Key::KeepSort), settings.sort.is_some(), false),
+        entry(t(Key::KeepTabs), settings.tabs.is_some(), false),
+        entry(t(Key::Default), is_on, true),
+        entry("English", !german, true),
+        entry("Deutsch", german, false),
+        entry(&about, false, true),
     ];
+    let change = |change: &dyn Fn(&mut Settings)| {
+        with(|app| {
+            app.settings.change(change);
+            app.redraw_all();
+        });
+    };
     match shell::own_menu(window, at, &entries) {
         Some(0) => drop(with(|app| app.toggle_hidden())),
-        Some(1) if is_on => takeover.turn_off(),
-        Some(1) => {
+        Some(1) => drop(with(|app| app.toggle_created())),
+        Some(2) => {
+            let sort = settings.sort.is_none().then_some(order);
+            change(&|settings| settings.sort = sort);
+        }
+        Some(3) => {
+            let on = settings.tabs.is_none();
+            change(&|settings| settings.tabs = on.then(Tabs::default));
+        }
+        Some(4) if is_on => takeover.turn_off(),
+        Some(4) => {
             let (text, title) = (
                 HSTRING::from(t(Key::TakeOver)),
                 HSTRING::from(t(Key::TakeOverTitle)),
@@ -307,18 +389,14 @@ fn app_menu(window: HWND, at: POINT) {
                 with(|app| app.say(tf(Key::Failed, &[&error.message()])));
             }
         }
-        Some(language @ (2 | 3)) => {
-            let language = if language == 2 {
+        Some(language @ (5 | 6)) => {
+            let language = if language == 5 {
                 Language::English
             } else {
                 Language::German
             };
             loc::set_language(language);
-            with(|app| {
-                app.settings.language = language;
-                app.settings.save();
-                app.redraw_all();
-            });
+            change(&|settings| settings.language = language);
         }
         Some(_) => drop(shell::run(
             &HSTRING::from(env!("CARGO_PKG_REPOSITORY")),
