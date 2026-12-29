@@ -413,7 +413,14 @@ impl Index {
     }
 
     pub fn folder(&self, at: u32) -> Folder {
-        self.folders().get(at as usize).copied().unwrap_or_default()
+        let mut folder = self.folders().get(at as usize).copied().unwrap_or_default();
+        // What is in a folder always comes after it. Otherwise, a damaged file could send a search
+        // in circles.
+        let end = folder.first as u64 + folder.children as u64;
+        if folder.first <= at || end > self.header.folders {
+            folder.children = 0;
+        }
+        folder
     }
 
     /// Folders that are not in another one of the index.

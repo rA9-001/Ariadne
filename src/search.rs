@@ -722,6 +722,17 @@ mod tests {
             let (task, _events) = task(&root, &place, "x");
             task.run();
         }
+        // Every folder in turn says that what is in it begins with the folder around all of them.
+        let (all, each) = (1 + 2 * 40, size_of::<index::Folder>());
+        let table = whole.len() - all * each - (all + 1) * size_of::<u32>();
+        for i in 0..all {
+            let mut bytes = whole.clone();
+            let first = table + i * each + std::mem::offset_of!(index::Folder, first);
+            bytes[first..first + 4].fill(0);
+            fs::write(&file, &bytes).unwrap();
+            let (task, _events) = task(&root, &place, "x");
+            task.run();
+        }
         fs::remove_dir_all(base).unwrap();
     }
 
