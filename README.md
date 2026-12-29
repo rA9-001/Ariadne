@@ -1,0 +1,92 @@
+# Ariadne
+
+> *Ariadne* (Ἀριάδνη) — the princess of Crete who gave Theseus a thread before he went into the
+> labyrinth. He found his way back along it, and so could everybody after him.
+
+A file explorer for Windows that opens instantly. One 600 KB executable, no installer, no
+runtime, and nothing in it that you do not need every day.
+
+<img src="docs/ariadne.png" alt="The Ariadne window: tabs on top, the path underlined by a red thread, places and drives on the left, and a list of files" width="780">
+
+## Install
+
+[Download `ariadne.exe`](https://github.com/rA9-001/Ariadne/releases/latest), put it wherever you
+want it to live, and run it.
+
+To use it instead of the Windows Explorer, open the menu `…` and choose **Open all folders in
+Ariadne**. From then on folders, drives and `Win+E` open in Ariadne. The same entry puts everything
+back. This needs no administrator rights and changes nothing for other users of the PC. The
+desktop, the taskbar and special places such as the control panel stay with Windows.
+
+SmartScreen warns about the download because the binary is not code-signed — *More info → Run
+anyway*, or build it yourself.
+
+## Use
+
+The red thread shows the way you came: click any part of the path to go back there.
+
+| | |
+| --- | --- |
+| `Enter` / `Backspace` | Open / one folder up |
+| `Alt+←` `Alt+→`, side buttons of the mouse | Back and forward |
+| `Ctrl+T` `Ctrl+W` `Ctrl+Tab`, middle click on a folder | Tabs |
+| Any letter | Jump to the next name that starts with it |
+| `Ctrl+F` | Filter this folder while typing. `Enter` searches everything below it |
+| `Ctrl+L` | Type a path. `Tab` completes it, and the name of a program starts it |
+| `F2` `Del` `Shift+Del` `Ctrl+Shift+N` | Rename, recycle, delete for good, new folder |
+| `Ctrl+X` `Ctrl+C` `Ctrl+V`, dragging | Move and copy, also from and to other programs |
+| `Ctrl+Z` | Undo renaming, moving, copying, creating and recycling |
+| `Ctrl+Shift+C` | Copy the path |
+| `Ctrl+H` | Hidden files |
+| `Alt+Enter` | Properties |
+
+A search takes several words in any order, and `*` and `?`: `invoice 2026 *.pdf`.
+
+A right click opens the menu of Windows, with the entries of all your programs. Ariadne is in
+English or German, dark or light, like your Windows.
+
+## What it costs
+
+Measured against the Windows Explorer on the same PC, taking turns, with the same method. Windows
+11, i9-10850K, median of nine rounds:
+
+| | Ariadne | Windows Explorer |
+| --- | --- | --- |
+| Open `C:\Windows\System32`, until the window is complete | 0.07 s | 0.77 s |
+| Open a folder with 100,000 files | 0.14 s | 1.36 s |
+| Processor time for opening `System32` | 0.17 s | 2.2 s |
+| Memory (private) with `System32` | 6.4 MB | 124 MB |
+| Memory with 100,000 files | 15 MB | 153 MB |
+
+While nothing happens, Ariadne takes no processor time at all. Repeat the measurement on your own PC
+with [`docs/measure.ps1`](docs/measure.ps1).
+
+There is not much left to gain: on this PC, a window with nothing in it is there less than 10 ms
+earlier. [How it gets there](docs/internals.md)
+
+## Limitations
+
+- There is one view, the list. It has no thumbnails.
+- The recycle bin, the control panel, phones and other places that are not on a disk open in the
+  Windows Explorer.
+- Windows' own open and save dialogs are not replaced.
+- When another program shows a file in its folder, the folder opens in Ariadne, but the file is not
+  selected. A program that starts `explorer.exe` by name still gets the Windows Explorer.
+- Screen readers cannot read the list.
+
+## Building
+
+Needs [Rust](https://rustup.rs) with its default toolchain for Windows (MSVC).
+
+```
+cargo build --release      ->  target\release\ariadne.exe
+cargo test
+```
+
+## Docs
+
+[How it works](docs/internals.md) — speed, memory, threads, taking over from the Explorer.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

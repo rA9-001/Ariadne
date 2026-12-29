@@ -1,0 +1,69 @@
+//! What the threads in the background tell the window.
+
+use crate::{icons, listing::Listing, ops, places::Drive};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicIsize, Ordering::*},
+        mpsc::Sender,
+    },
+};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    UI::WindowsAndMessaging::{PostMessageW, WM_APP},
+};
+
+/// Tells the window to look at its events.
+pub const WM_EVENT: u32 = WM_APP + 1;
+
+pub enum Event {
+    /// A folder was read. Its entries are in the order of their names.
+    Listed {
+        turn: u64,
+        result: io::Result<Listing>,
+    },
+    /// The search found something, or is done.
+    Found {
+        turn: u64,
+        batch: Listing,
+        done: bool,
+    },
+    Icon(icons::Loaded),
+    Drives(Vec<Drive>),
+    /// Copying, moving, deleting or renaming is over.
+    Finished(ops::Outcome),
+    /// Files were handed to their programs.
+    Opened,
+    /// A link turned out to lead to a folder.
+    Go(PathBuf),
+}
+
+/// The window, once there is one. The first folder is read before that.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_window(window: HWND) {
+    WINDOW.store(window.0 as isize, SeqCst);
+    wake();
+}
+
+fn wake() {
+    let window = WINDOW.load(SeqCst);
+    if window != 0 {
+        let window = Some(HWND(window as _));
+        let _ = unsafe { PostMessageW(window, WM_EVENT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// The way to the window. Any thread can have one.
+#[derive(Clone)]
+pub struct Post(pub Sender<Event>);
+
+impl Post {
+    pub fn send(&self, event: Event) {
+        // The window closed in the meantime, and nobody needs the answer any more.
+        if self.0.send(event).is_ok() {
+            wake();
+        }
+    }
+}

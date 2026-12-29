@@ -1,0 +1,152 @@
+//! Every piece of text Ariadne shows, in both languages side by side. A missing translation or a
+//! mistyped key does not compile.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Language {
+    English,
+    German,
+}
+
+static GERMAN: AtomicBool = AtomicBool::new(false);
+
+pub fn language() -> Language {
+    if GERMAN.load(Relaxed) {
+        Language::German
+    } else {
+        Language::English
+    }
+}
+
+pub fn set_language(language: Language) {
+    GERMAN.store(language == Language::German, Relaxed);
+}
+
+/// The language Windows itself is in.
+pub fn of_windows() -> Language {
+    const GERMAN: u16 = 0x07;
+    let language = unsafe { GetUserDefaultUILanguage() };
+    if language & 0x3FF == GERMAN {
+        Language::German
+    } else {
+        Language::English
+    }
+}
+
+macro_rules! texts {
+    ($($key:ident: $english:expr, $german:expr;)*) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum Key { $($key),* }
+
+        impl Key {
+            #[cfg(test)]
+            const ALL: &'static [Key] = &[$(Key::$key),*];
+
+            const fn both(self) -> (&'static str, &'static str) {
+                match self { $(Key::$key => ($english, $german)),* }
+            }
+        }
+    };
+}
+
+/// The text for a key in the current language.
+pub fn t(key: Key) -> &'static str {
+    let (english, german) = key.both();
+    if language() == Language::German {
+        german
+    } else {
+        english
+    }
+}
+
+/// The text with `{0}`, `{1}` … replaced.
+pub fn tf(key: Key, args: &[&str]) -> String {
+    let mut text = t(key).to_owned();
+    for (i, arg) in args.iter().enumerate() {
+        text = text.replace(&format!("{{{i}}}"), arg);
+    }
+    text
+}
+
+texts! {
+    // ---------- Places ----------
+    Profile: "Home", "Benutzerordner";
+    Desktop: "Desktop", "Desktop";
+    Downloads: "Downloads", "Downloads";
+    Documents: "Documents", "Dokumente";
+    Pictures: "Pictures", "Bilder";
+    Music: "Music", "Musik";
+    Videos: "Videos", "Videos";
+    OneDrive: "OneDrive", "OneDrive";
+    RecycleBin: "Recycle Bin", "Papierkorb";
+    DriveLocal: "Local Disk", "Lokaler Datenträger";
+    DriveRemovable: "Removable Disk", "Wechseldatenträger";
+    DriveNetwork: "Network Drive", "Netzlaufwerk";
+    DriveDisc: "Disc Drive", "CD-Laufwerk";
+    Free: "{0} free", "{0} frei";
+
+    // ---------- List ----------
+    ColumnName: "Name", "Name";
+    ColumnModified: "Modified", "Geändert";
+    ColumnKind: "Type", "Typ";
+    ColumnFolder: "Folder", "Ordner";
+    ColumnSize: "Size", "Größe";
+    Empty: "This folder is empty", "Dieser Ordner ist leer";
+    NoMatches: "Nothing here matches", "Hier passt nichts";
+
+    // ---------- Bars ----------
+    SearchHint: "Filter — Enter searches below", "Filtern — Enter sucht tiefer";
+    Items: "{0} items", "{0} Elemente";
+    OneItem: "1 item", "1 Element";
+    Selected: "{0} of {1} selected", "{0} von {1} ausgewählt";
+    Searching: "Searching … {0} folders, {1} found", "Suche … {0} Ordner, {1} gefunden";
+    Found: "{0} found", "{0} gefunden";
+
+    // ---------- Menus ----------
+    OpenInNewTab: "Open in new tab", "In neuem Tab öffnen";
+    OpenContaining: "Open the folder it is in", "Übergeordneten Ordner öffnen";
+    CopyPath: "Copy path", "Pfad kopieren";
+    NewFolder: "New folder", "Neuer Ordner";
+    Undo: "Undo", "Rückgängig";
+    ShowHidden: "Hidden files", "Versteckte Dateien";
+    EmptyBin: "Empty the recycle bin", "Papierkorb leeren";
+    Open: "Open", "Öffnen";
+    Default: "Open all folders in Ariadne", "Alle Ordner in Ariadne öffnen";
+    OpenInAriadne: "Open in Ariadne", "In Ariadne öffnen";
+    About: "Ariadne {0} on GitHub", "Ariadne {0} auf GitHub";
+
+    // ---------- Messages ----------
+    TakeOverTitle: "Open all folders in Ariadne?", "Alle Ordner in Ariadne öffnen?";
+    TakeOver:
+        "Folders, drives and Win+E will open in Ariadne instead of the Windows Explorer. \
+         The desktop and the taskbar stay as they are.\n\n\
+         The same menu entry turns it off again. Do that before you delete Ariadne.",
+        "Ordner, Laufwerke und Win+E öffnen sich dann in Ariadne statt im Windows Explorer. \
+         Desktop und Taskleiste bleiben, wie sie sind.\n\n\
+         Derselbe Menüpunkt schaltet das wieder aus. Mach das, bevor du Ariadne löschst.";
+    Failed: "That did not work: {0}", "Das hat nicht geklappt: {0}";
+    BadName:
+        "A name cannot contain any of these: \\ / : * ? \" < > |",
+        "Diese Zeichen gehen in Namen nicht: \\ / : * ? \" < > |";
+    NothingToUndo: "There is nothing to undo", "Es gibt nichts rückgängig zu machen";
+    PathCopied: "Path copied", "Pfad kopiert";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_languages_have_the_same_gaps_to_fill() {
+        for key in Key::ALL {
+            let (english, german) = key.both();
+            assert!(!english.is_empty() && !german.is_empty());
+            for gap in ["{0}", "{1}", "{2}"] {
+                assert_eq!(english.contains(gap), german.contains(gap), "{key:?}");
+            }
+        }
+        assert_eq!(tf(Key::Selected, &["1", "2"]), "1 of 2 selected");
+    }
+}
