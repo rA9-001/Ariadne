@@ -1,6 +1,6 @@
 //! What the threads in the background tell the window.
 
-use crate::{icons, listing::Listing, ops, places::Drive};
+use crate::{icons, listing::Listing, ops, places::Drive, update};
 use std::{
     io,
     path::PathBuf,
@@ -41,12 +41,15 @@ pub enum Event {
     Drives(Vec<Drive>),
     /// Copying, moving, deleting or renaming is over.
     Finished(ops::Outcome),
-    /// Files were handed to their programs, or this went wrong before.
+    /// Files were handed to their programs, or this went wrong before. Or another job is over that
+    /// nothing else has to be said about.
     Opened(Option<String>),
     /// A link turned out to lead to a folder, or there was a ZIP file in another one.
     Go(PathBuf),
     /// Another program wants these files in the folder to be selected.
     Mark(Vec<PathBuf>),
+    /// What came of looking for a newer version, or of installing it.
+    Update(update::News),
 }
 
 /// The window, once there is one. The first folder is read before that.

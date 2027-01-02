@@ -31,11 +31,14 @@ mod takeover;
 mod theme;
 mod ui;
 mod unpack;
+mod update;
 mod walk;
 mod wipe;
 
 use places::Place;
+use settings::Tabs;
 use std::{
+    ffi::OsString,
     io,
     path::{Path, PathBuf},
 };
@@ -44,15 +47,58 @@ use windows::{Win32::System::Environment::ExpandEnvironmentStringsW, core::HSTRI
 fn main() {
     let settings = settings::Settings::load();
     loc::set_language(settings.language);
-    let argument = std::env::args().nth(1).unwrap_or_default();
+    let mut arguments = std::env::args_os().skip(1);
+    let argument = arguments.next().unwrap_or_default();
+    let argument = argument.to_string_lossy();
     let takeover = takeover::Takeover::default();
-    match argument.as_str() {
+    match &*argument {
         // Without a window, for setting up a PC with a script. The menu does the same.
         "--set-default" => std::process::exit(takeover.turn_on().is_err() as i32),
         "--remove" => return takeover.turn_off(),
         _ => {}
     }
-    ui::run(target(&argument), settings);
+    let start = again(&argument, arguments).unwrap_or_else(|| {
+        target(&argument).map_or(Start::Main, |(folder, file)| Start::Folder(folder, file))
+    });
+    ui::run(start, settings);
+}
+
+/// What a window begins with.
+enum Start {
+    /// Where the last window was, or else all drives.
+    Main,
+    /// A folder that somebody asked for, and maybe what to select in it.
+    Folder(PathBuf, Option<PathBuf>),
+    /// The tabs of a window that had to end for an update, and whether it was the main one.
+    Again(Tabs, bool),
+}
+
+/// How a window says that another one takes its place: its tabs, and which one is in front.
+const AGAIN: &str = "--tabs";
+const AGAIN_MAIN: &str = "--main-tabs";
+
+fn again(word: &str, mut rest: impl Iterator<Item = OsString>) -> Option<Start> {
+    if ![AGAIN, AGAIN_MAIN].contains(&word) {
+        return None;
+    }
+    let active = rest.next()?.to_str()?.parse().ok()?;
+    let paths: Vec<_> = rest
+        .map(|path| clean(Path::new(""), &path.to_string_lossy()))
+        .collect();
+    (!paths.is_empty()).then_some(Start::Again(Tabs { paths, active }, word == AGAIN_MAIN))
+}
+
+/// The other direction: the arguments for a new window with these tabs.
+fn as_before(tabs: &Tabs, is_main: bool) -> String {
+    let word = if is_main { AGAIN_MAIN } else { AGAIN };
+    let mut line = format!("{word} {}", tabs.active);
+    for path in &tabs.paths {
+        let path = path.to_string_lossy();
+        // A single one before the quote would be part of the path.
+        let end = if path.ends_with('\\') { "\\" } else { "" };
+        line.push_str(&format!(" \"{path}{end}\""));
+    }
+    line
 }
 
 /// The folder to open, and what to select in it.
@@ -153,6 +199,45 @@ mod tests {
         assert_eq!(target(r"C:\Windows\explorer.exe"), expected);
         assert_eq!(target(r"/select,C:\Windows\explorer.exe"), expected);
         assert_eq!(target(r#"/select,"C:\Windows\explorer.exe""#), expected);
+    }
+
+    #[test]
+    fn tabs_come_back_after_an_update() {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::{Foundation::*, UI::Shell::CommandLineToArgvW};
+        let paths = [
+            r"C:\",
+            r"C:\Two words\ä 日本",
+            r"\\nas\films",
+            r"\\nas",
+            r"C:\a.zip\in it",
+            places::COMPUTER,
+            places::RECYCLE_BIN,
+        ];
+        let paths = paths.map(PathBuf::from).to_vec();
+        let tabs = Tabs { paths, active: 3 };
+        for is_main in [true, false] {
+            let line = HSTRING::from(format!("ariadne.exe {}", as_before(&tabs, is_main)));
+            let mut arguments = Vec::new();
+            unsafe {
+                let mut count = 0;
+                let all = CommandLineToArgvW(&line, &mut count);
+                for i in 1..count as usize {
+                    arguments.push(OsString::from_wide((*all.add(i)).as_wide()));
+                }
+                LocalFree(Some(HLOCAL(all.cast())));
+            }
+            let mut arguments = arguments.into_iter();
+            let word = arguments.next().unwrap().into_string().unwrap();
+            let Some(Start::Again(again, was_main)) = again(&word, arguments) else {
+                panic!("{line}");
+            };
+            assert_eq!((again, was_main), (tabs.clone(), is_main));
+        }
+        // Without any, it starts like always.
+        assert!(again(AGAIN, ["0".into()].into_iter()).is_none());
+        assert!(again(AGAIN, ["x".into(), r"C:\".into()].into_iter()).is_none());
+        assert!(again(r"C:\", std::iter::empty()).is_none());
     }
 
     #[test]

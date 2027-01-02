@@ -10,7 +10,7 @@ mod tab;
 mod view;
 
 use crate::{
-    archive, clipboard, drag,
+    Start, archive, as_before, clipboard, drag,
     event::{self, Event, Post, WM_EVENT},
     folder::Folder,
     gfx::{Canvas, Rect},
@@ -25,6 +25,7 @@ use crate::{
     shell,
     takeover::Takeover,
     theme::Theme,
+    update::{self, News, Release},
 };
 use edit::{Edit, Kind};
 use input::Press;
@@ -99,6 +100,8 @@ pub struct App {
     going: Going,
     /// The window is closed, but the jobs have to be finished.
     closing: bool,
+    /// Somebody asked for a newer version, and there is no answer yet.
+    updating: bool,
     /// The shell may just have made a new file here, which wants a name.
     expecting: Option<Instant>,
     /// Something new that gets a name as soon as it is in the list.
@@ -167,25 +170,30 @@ const FIRST: Duration = Duration::from_millis(150);
 /// The same for every other folder.
 const NEXT: Duration = Duration::from_millis(60);
 
-/// Shows a folder, with something in it selected if there is a second path. Without `target`,
-/// that is where the last window was, or else all drives.
-pub fn run(target: Option<(PathBuf, Option<PathBuf>)>, settings: Settings) {
+/// Shows the window until it is closed.
+pub fn run(start: Start, settings: Settings) {
     let (sender, events) = channel();
     let post = Post(sender);
-    let is_main = target.is_none();
+    let is_main = matches!(start, Start::Main | Start::Again(_, true));
     // Only a folder by itself may be missing the file that somebody wants to show in it.
-    let asked = match &target {
-        Some((folder, None)) if folder.is_absolute() => Some((folder.clone(), post.clone())),
+    let asked = match &start {
+        Start::Folder(folder, None) if folder.is_absolute() => Some((folder.clone(), post.clone())),
         _ => None,
     };
-    let Tabs { mut paths, active } = settings
-        .tabs
-        .clone()
-        .filter(|_| is_main)
-        .unwrap_or_default();
-    let (path, select) = target.unwrap_or((places::COMPUTER.into(), None));
+    let mut notice = None;
+    let (Tabs { mut paths, active }, select) = match start {
+        Start::Main => (settings.tabs.clone().unwrap_or_default(), None),
+        Start::Folder(folder, file) => {
+            let paths = vec![folder];
+            (Tabs { paths, active: 0 }, file)
+        }
+        Start::Again(tabs, _) => {
+            notice = Some(tf(Key::Updated, &[env!("CARGO_PKG_VERSION")]));
+            (tabs, None)
+        }
+    };
     if paths.is_empty() {
-        paths.push(path);
+        paths.push(places::COMPUTER.into());
     }
     let order = settings.sort.unwrap_or_default();
     let tabs = paths.into_iter().map(|path| Tab::new(path, order));
@@ -216,9 +224,10 @@ pub fn run(target: Option<(PathBuf, Option<PathBuf>)>, settings: Settings) {
         jobs: 0,
         going: Going::default(),
         closing: false,
+        updating: false,
         expecting: None,
         unnamed: None,
-        notice: None,
+        notice,
         hot: None,
         press: None,
         drop: None,
@@ -258,11 +267,16 @@ pub fn run(target: Option<(PathBuf, Option<PathBuf>)>, settings: Settings) {
         if let Some((folder, post)) = asked
             // So that it can be tried without changing what opens folders on this PC.
             && (takeover.is_on() || cfg!(debug_assertions))
-            && let Some(window) = event::window()
         {
-            mark::offer(window, &folder, &post);
+            // This may take seconds, and tidying up should not wait for that.
+            thread::spawn(move || {
+                if let Some(window) = event::window() {
+                    mark::offer(window, &folder, &post);
+                }
+            });
         }
         archive::tidy_up();
+        update::tidy_up();
     });
 
     let mut message = MSG::default();
@@ -951,6 +965,45 @@ impl App {
                     self.refresh_and_select(paths);
                 }
             }
+            Event::Update(news) => self.updated(news),
+        }
+    }
+
+    // ---------- A newer version ----------
+
+    fn look_for_update(&mut self) {
+        if !std::mem::replace(&mut self.updating, true) {
+            self.say(t(Key::LookingForUpdate).into());
+            let post = self.post.clone();
+            thread::spawn(move || post.send(Event::Update(update::Source::default().look())));
+        }
+    }
+
+    fn update(&mut self, release: Release) {
+        self.updating = true;
+        self.say(tf(Key::Updating, &[&update::text(release.version)]));
+        // Closing the window must not end this in the middle.
+        self.jobs += 1;
+        let post = self.post.clone();
+        thread::spawn(move || {
+            let news = update::Source::default().install(&release);
+            post.send(Event::Update(news));
+            post.send(Event::Opened(None));
+        });
+    }
+
+    fn updated(&mut self, news: News) {
+        self.updating = false;
+        match news {
+            News::Latest => self.say(tf(Key::UpToDate, &[env!("CARGO_PKG_VERSION")])),
+            News::Newer(release) => self.later.push(Later::Update(release)),
+            News::Installed if self.closing => {}
+            News::Installed => {
+                self.remember();
+                let arguments = as_before(&self.open_tabs(), self.is_main);
+                self.later.push(Later::Restart(arguments));
+            }
+            News::Failed(error) => self.say(tf(Key::Failed, &[&error])),
         }
     }
 
@@ -1174,12 +1227,16 @@ impl App {
     // ---------- The end ----------
 
     /// Writes down what the next window needs to know.
-    fn remember(&mut self) {
-        let (window, maximized) = frame::placement(self.window);
-        let tabs = Tabs {
+    fn open_tabs(&self) -> Tabs {
+        Tabs {
             paths: self.tabs.iter().map(|tab| tab.path.clone()).collect(),
             active: self.active,
-        };
+        }
+    }
+
+    fn remember(&mut self) {
+        let (window, maximized) = frame::placement(self.window);
+        let tabs = self.open_tabs();
         let is_main = self.is_main;
         self.settings.change(|settings| {
             (settings.window, settings.maximized) = (Some(window), maximized);

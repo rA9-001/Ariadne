@@ -10,6 +10,7 @@ use crate::{
     settings::{Settings, Tabs},
     shell::{self, Chosen, Entry, Target},
     takeover::Takeover,
+    update::{self, Release},
 };
 use std::path::PathBuf;
 use windows::{
@@ -46,6 +47,10 @@ pub enum Later {
     /// Something from the path field that is not a path.
     Run(String, PathBuf),
     NewWindow(PathBuf),
+    /// Asks whether this version is to be installed.
+    Update(Release),
+    /// Opens a window with these arguments instead of this one.
+    Restart(String),
     Minimise,
     /// Gives the focused file a name.
     Rename,
@@ -107,6 +112,18 @@ pub fn run(later: Later) {
             }
             Err(_) => Ok(()),
         },
+        Later::Update(release) => {
+            offer(window, release);
+            Ok(())
+        }
+        Later::Restart(arguments) => {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let started = shell::run(&HSTRING::from(exe.as_path()), Some(&arguments), None);
+            if started.is_ok() {
+                with(|app| app.later.push(Later::Close));
+            }
+            started
+        }
         Later::Minimise => {
             let _ = unsafe { ShowWindow(window, SW_MINIMIZE) };
             Ok(())
@@ -361,6 +378,15 @@ fn conditions_menu(window: HWND, at: POINT) {
     }
 }
 
+fn offer(window: HWND, release: Release) {
+    let title = HSTRING::from(tf(Key::UpdateTitle, &[&update::text(release.version)]));
+    let text = HSTRING::from(tf(Key::Update, &[env!("CARGO_PKG_VERSION")]));
+    let style = MB_OKCANCEL | MB_ICONQUESTION;
+    if unsafe { MessageBoxW(Some(window), &text, &title, style) } == IDOK {
+        with(|app| app.update(release));
+    }
+}
+
 fn app_menu(window: HWND, at: POINT) {
     let Some((settings, order)) = with(|app| (app.settings.clone(), app.tab().order)) else {
         return;
@@ -384,7 +410,8 @@ fn app_menu(window: HWND, at: POINT) {
         entry(t(Key::Default), is_on, true),
         entry("English", !german, true),
         entry("Deutsch", german, false),
-        entry(&about, false, true),
+        entry(t(Key::LookForUpdate), false, true),
+        entry(&about, false, false),
     ];
     let change = |change: &dyn Fn(&mut Settings)| {
         with(|app| {
@@ -428,6 +455,7 @@ fn app_menu(window: HWND, at: POINT) {
             loc::set_language(language);
             change(&|settings| settings.language = language);
         }
+        Some(9) => drop(with(|app| app.look_for_update())),
         Some(_) => drop(shell::run(
             &HSTRING::from(env!("CARGO_PKG_REPOSITORY")),
             None,

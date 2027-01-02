@@ -291,3 +291,22 @@ recycle bin, and `ariadne.exe /select,<file>` selects a file in its folder.
 Settings, pinned folders and, if they are to be remembered, the sorting and the tabs of the window that
 was closed last are in `%AppData%\Ariadne\settings.txt`. To remove Ariadne, turn the takeover off, then
 delete the executable, this folder and `%LocalAppData%\Ariadne`.
+
+## Updating
+
+There is no second program for updates, and nothing that runs in the background. Ariadne asks GitHub when
+somebody chooses **Check for updates**, and never on its own. It says no more than its name.
+
+- **Downloading and checking is done by Windows**, with `winhttp.dll` and `bcrypt.dll`. They are only
+  loaded at that moment. In the program, all of it takes 22 KB.
+- **The connection is encrypted**, and Windows checks the certificate. Size and SHA-256 have to be what
+  GitHub says about the file, or it is not used. An older version is never installed.
+- **A program that is running cannot be overwritten, but it can be renamed.** The new file is written
+  next to the old one. Then the old one gets the ending `.before-update`, and the new one its name. If the
+  second step fails, the first one is taken back. The next window deletes the old file as soon as nothing
+  runs it any more.
+- **The window starts again** with the same tabs, in the same place. Copying that is still going on is
+  finished first, out of sight.
+
+If somebody else could publish files under this account on GitHub, this would install them. There is no
+signature that would prevent that.

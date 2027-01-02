@@ -157,6 +157,7 @@ texts! {
     Open: "Open", "Öffnen";
     Default: "Set as default", "Als Standard festlegen";
     OpenInAriadne: "Open in Ariadne", "In Ariadne öffnen";
+    LookForUpdate: "Check for updates", "Nach Updates suchen";
     About: "Ariadne {0} on GitHub", "Ariadne {0} auf GitHub";
 
     // ---------- Messages ----------
@@ -170,6 +171,21 @@ texts! {
          ebenso „Im Ordner anzeigen“ in den meisten anderen Programmen. Desktop und Taskleiste \
          bleiben, wie sie sind.\n\n\
          Derselbe Menüpunkt schaltet das wieder aus. Mach das, bevor du Ariadne löschst.";
+    LookingForUpdate: "Checking for updates …", "Suche nach Updates …";
+    UpToDate: "Ariadne {0} is the latest version", "Ariadne {0} ist die neueste Version";
+    UpdateTitle: "Ariadne {0} is available", "Ariadne {0} ist verfügbar";
+    Update:
+        "You have version {0}. Update now?\n\n\
+         Ariadne restarts after that, with the same tabs.",
+        "Du hast Version {0}. Jetzt aktualisieren?\n\n\
+         Danach startet Ariadne neu, mit denselben Tabs.";
+    Updating: "Installing Ariadne {0} …", "Ariadne {0} wird installiert …";
+    Updated: "Ariadne is now version {0}", "Ariadne ist jetzt Version {0}";
+    NoAnswer: "GitHub cannot be reached", "GitHub ist nicht erreichbar";
+    OddAnswer: "GitHub answered with error {0}", "GitHub antwortet mit Fehler {0}";
+    BadDownload:
+        "What GitHub sent is damaged. Nothing was changed",
+        "Was GitHub geschickt hat, ist beschädigt. Es wurde nichts geändert";
     Packing: "Packing", "Packen";
     Unpacking: "Unpacking", "Entpacken";
     OnlyToRead:

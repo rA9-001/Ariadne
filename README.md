@@ -59,6 +59,9 @@ The menu `…` turns on what not everybody needs: thumbnails for pictures and vi
 folders, a column for the date of creation, and remembering the sorting and the tabs until the next
 time. All of that is off until you want it, and costs nothing until then.
 
+**Check for updates** in the same menu asks GitHub for a newer version, downloads it, and starts it
+with the same tabs. Ariadne never asks on its own.
+
 ## Search
 
 A search takes several words in any order, and `*` and `?`: `invoice 2026 *.pdf`. The funnel next to

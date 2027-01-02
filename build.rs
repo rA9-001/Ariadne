@@ -1,6 +1,12 @@
 /// Libraries that only some things need, such as opening a file. Loading them on first use keeps
 /// them out of the launch.
-const DELAY_LOADED: [&str; 3] = ["ole32.dll", "oleaut32.dll", "shell32.dll"];
+const DELAY_LOADED: [&str; 5] = [
+    "bcrypt.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "shell32.dll",
+    "winhttp.dll",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=res");
