@@ -52,6 +52,10 @@ ZIP files open like folders, also those inside other ZIP files. Search in them, 
 and drag files out of them. **Unpack everything** puts it all into a new folder next to the ZIP file.
 To make one, select what belongs in it, and choose **Pack into a ZIP file** after a right click.
 
+Every folder has its own sorting: click the head of a column, and only this folder changes.
+**Downloads** begins with what came last, under headings such as *Today* and *Last week*, until you
+sort it otherwise.
+
 **Network** is next to your drives, with the computers around you and the folders they share. One
 that is not listed opens when you type `\\name` as the path.
 

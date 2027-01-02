@@ -203,13 +203,26 @@ pub fn sort(listing: &Listing, order: &mut [u32], sort: Sort) {
         }
     }
     order[folders..].copy_from_slice(&files);
+    sort_parts(listing, order, folders, sort);
+}
+
+/// Puts entries in the order in which they came. Folders are not in front here, so that what was
+/// unpacked is next to the file it came in.
+pub fn by_arrival(listing: &Listing, order: &mut [u32], descending: bool) {
+    let by = Column::Created;
+    sort_parts(listing, order, 0, Sort { by, descending });
+}
+
+/// Sorts the first entries, and then the others.
+fn sort_parts(listing: &Listing, order: &mut [u32], first: usize, sort: Sort) {
+    let entry = |index: u32| &listing.entries[index as usize];
     let kinds = if sort.by == Column::Kind {
         kinds(listing)
     } else {
         Vec::new()
     };
-    let (folders, files) = order.split_at_mut(folders);
-    for part in [folders, files] {
+    let (first, others) = order.split_at_mut(first);
+    for part in [first, others] {
         let value = |index: u32| match sort.by {
             Column::Name => index as u64,
             // Negative times do not exist, but nothing goes wrong with them either.

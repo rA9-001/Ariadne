@@ -3,6 +3,7 @@
 use super::view::View;
 use crate::{
     archive,
+    days::Steps,
     event::Post,
     folder::Folder,
     icons::is_picture,
@@ -33,10 +34,8 @@ pub struct Tab {
     place: Place,
     pub listing: Listing,
     pub view: View,
-    /// The order of files. What the tab shows can have another one: see `sort`.
+    /// The order of the folder. What the tab shows can have another one: see `sort`.
     pub order: Sort,
-    /// The recycle bin has an order of its own.
-    bin_sort: Sort,
     pub back: Vec<Visit>,
     pub forward: Vec<Visit>,
 
@@ -67,17 +66,11 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(path: PathBuf, order: Sort) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self {
             place: Place::of(&path),
             path,
-            order,
             loading: true,
-            // What was deleted by mistake was usually deleted just now.
-            bin_sort: Sort {
-                by: Column::Modified,
-                descending: true,
-            },
             ..Self::default()
         }
     }
@@ -140,31 +133,42 @@ impl Tab {
         !self.shows_bin() && (entry.is_folder() || archive())
     }
 
+    /// Whether it shows what was downloaded, and when.
+    pub fn is_downloads(&self) -> bool {
+        self.search.is_none() && places::is_downloads(&self.path)
+    }
+
+    fn is_by_arrival(&self) -> bool {
+        self.order.by == Column::Created && self.is_downloads()
+    }
+
     pub fn sort(&self) -> Sort {
-        match self.place {
-            Place::RecycleBin => self.bin_sort,
+        match self.order.by {
             // The drives have their letters.
-            Place::Computer if self.search.is_none() => Sort::default(),
+            _ if self.shows_drives() => Sort::default(),
+            // A search does not find out when something was created.
+            Column::Created if self.search.is_some() => Sort {
+                by: Column::Modified,
+                ..self.order
+            },
             _ => self.order,
         }
     }
 
     /// Sorts by a column, or the other way round if it does so already.
     pub fn sort_by(&mut self, column: Column) {
-        let sort = if self.shows_bin() {
-            &mut self.bin_sort
-        } else {
-            &mut self.order
-        };
+        let now = self.sort();
         // What is new and what is large is what people look for first.
         use Column::*;
-        let descending = matches!(column, Modified | Created | Size);
-        sort.descending = if sort.by == column {
-            !sort.descending
-        } else {
-            descending
+        let descending = match column {
+            _ if now.by == column => !now.descending,
+            Modified | Created | Size => true,
+            Name | Kind => false,
         };
-        sort.by = column;
+        self.order = Sort {
+            by: column,
+            descending,
+        };
     }
 
     /// What the tab is called.
@@ -230,6 +234,8 @@ impl Tab {
     fn enter(&mut self, path: PathBuf) {
         self.place = Place::of(&path);
         self.path = path;
+        // Every folder has an order of its own.
+        self.order = Sort::default();
         self.loading = true;
         self.query.clear();
         self.search = None;
@@ -330,8 +336,25 @@ impl Tab {
         if !hidden && self.search.is_none() && !self.shows_bin() {
             order.retain(|&index| !listing.entries[index as usize].is_hidden());
         }
-        sort::sort(listing, &mut order, self.sort());
+        if self.is_by_arrival() {
+            sort::by_arrival(listing, &mut order, self.order.descending);
+        } else {
+            sort::sort(listing, &mut order, self.sort());
+        }
         self.view.show(order, self.listing.entries.len());
+        self.divide();
+    }
+
+    /// Writes above what was downloaded how long ago that was. There is no room for that between
+    /// pictures.
+    pub fn divide(&mut self) {
+        let listing = &self.listing;
+        self.view.headings = if self.is_by_arrival() && !self.previews {
+            let arrived = |&entry: &u32| listing.created(entry as usize);
+            Steps::now().divide(&self.view.order, arrived)
+        } else {
+            Vec::new()
+        };
     }
 
     /// Decides how to show the folder. `wanted` says whether pictures are to be shown at all.
@@ -343,6 +366,7 @@ impl Tab {
         };
         let is_folder = self.target().is_some() && self.search.is_none();
         self.previews = wanted && is_folder && has_pictures();
+        self.divide();
     }
 
     /// Whether the entries are next to each other as well as below each other.
@@ -463,7 +487,7 @@ mod tests {
     use super::*;
 
     fn tab(names: &[&str]) -> Tab {
-        let mut tab = Tab::new(PathBuf::from(r"C:\a\b"), Sort::default());
+        let mut tab = Tab::new(PathBuf::from(r"C:\a\b"));
         fill(&mut tab, names);
         tab
     }
@@ -514,14 +538,12 @@ mod tests {
         let mut tab = tab(&["x", "y", "z"]);
         tab.go(PathBuf::from(r"C:\a\b\c"));
         fill(&mut tab, &["1", "2", "3"]);
-        tab.sort_by(Column::Size);
         tab.view.select(1, super::super::view::How::Alone);
         tab.view.top = 5;
         tab.rest();
         assert!(tab.loading && tab.listing.entries.is_empty());
         fill(&mut tab, &["1", "2", "3"]);
         assert_eq!((focused(&tab).as_str(), tab.view.top), ("2", 5));
-        assert_eq!(tab.sort().by, Column::Size);
         assert!(tab.step(true));
         assert_eq!(tab.path, PathBuf::from(r"C:\a\b"));
     }
@@ -536,7 +558,7 @@ mod tests {
             total: 2,
         };
         let drives = [drive(r"C:\", "Zebra"), drive(r"D:\", "Ant")];
-        let mut tab = Tab::new(PathBuf::from(r"D:\"), Sort::default());
+        let mut tab = Tab::new(PathBuf::from(r"D:\"));
         assert!(tab.has_files() && tab.target().is_some());
         tab.sort_by(Column::Size);
         tab.go(places::parent(&tab.path).unwrap());
@@ -548,13 +570,12 @@ mod tests {
         assert_eq!(tab.selection(), [PathBuf::from(r"D:\")]);
         assert_eq!(places::parent(&tab.path), None);
         assert_eq!(tab.sort(), Sort::default());
-        assert!(tab.step(true));
-        assert_eq!(tab.sort().by, Column::Size);
     }
 
     #[test]
     fn the_recycle_bin_shows_hidden_files_and_begins_with_the_latest() {
-        let mut tab = Tab::new(places::RECYCLE_BIN.into(), Sort::default());
+        let mut tab = Tab::new(places::RECYCLE_BIN.into());
+        tab.order = places::order(&tab.path);
         let mut listing = Listing::default();
         for (i, name) in ["old", "new", "old"].iter().enumerate() {
             let name: Vec<u16> = name.encode_utf16().collect();
@@ -571,6 +592,65 @@ mod tests {
         let again = tab.listing.clone();
         tab.fill(again, false);
         assert_eq!(tab.selection(), [PathBuf::from(r"C:\bin\$R0")]);
+    }
+
+    #[test]
+    fn downloads_begin_with_what_came_last_and_say_when() {
+        use crate::loc::Key;
+        use std::{fs, os::windows::fs::FileTimesExt, time::*};
+        // The file system makes the dates, in a folder that stands for the real one.
+        let folder = std::env::temp_dir().join("ariadne-downloads");
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(folder.join("zebra")).unwrap();
+        let days = |days: u64| SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        let file = |name: &str, created, modified| {
+            let file = fs::File::create(folder.join(name)).unwrap();
+            let times = fs::FileTimes::new().set_modified(modified);
+            file.set_times(times.set_created(created)).unwrap();
+        };
+        // Downloaded long ago and changed just now, and the other way round.
+        file("a.txt", days(900), days(0));
+        file("b.zip", days(800), days(1));
+        file("c.pdf", days(0), days(2000));
+        let fill = |tab: &mut Tab| {
+            let mut listing = Listing::read(&folder, true).unwrap();
+            sort::by_name(&mut listing);
+            tab.fill(listing, false);
+        };
+        let names = |tab: &Tab| -> Vec<String> {
+            let entries = (0..tab.view.len()).map(|i| &tab.listing.entries[tab.view.entry(i)]);
+            entries
+                .map(|entry| String::from_utf16_lossy(tab.listing.name(entry)))
+                .collect()
+        };
+        let id = windows::Win32::UI::Shell::FOLDERID_Downloads;
+        let mut tab = Tab::new(places::known_path(&id).unwrap());
+        tab.order = places::order(&tab.path);
+        fill(&mut tab);
+        // A folder is not in front of a file that came later.
+        assert_eq!(names(&tab), ["c.pdf", "zebra", "b.zip", "a.txt"]);
+        let steps = |tab: &Tab| tab.view.headings.clone();
+        assert_eq!(steps(&tab), [(0, Key::Today), (2, Key::LongAgo)]);
+        tab.query = "b".into();
+        tab.arrange(false);
+        assert_eq!(steps(&tab), [(0, Key::Today), (1, Key::LongAgo)]);
+        tab.query.clear();
+        // The other way round, and by name, which is like everywhere else.
+        tab.sort_by(Column::Created);
+        tab.arrange(false);
+        assert_eq!(names(&tab), ["a.txt", "b.zip", "zebra", "c.pdf"]);
+        assert_eq!(steps(&tab), [(0, Key::LongAgo), (2, Key::Today)]);
+        tab.sort_by(Column::Name);
+        tab.arrange(false);
+        assert_eq!(names(&tab), ["zebra", "a.txt", "b.zip", "c.pdf"]);
+        assert_eq!(steps(&tab), []);
+        // In any other folder, folders are in front even if it is in the same order.
+        tab.go(r"C:\a".into());
+        tab.sort_by(Column::Created);
+        fill(&mut tab);
+        assert_eq!(names(&tab), ["zebra", "c.pdf", "b.zip", "a.txt"]);
+        assert_eq!(steps(&tab), []);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -496,6 +496,7 @@ impl App {
                 Column::Name => Key::ColumnName,
                 Column::Modified if self.tab().shows_bin() => Key::ColumnDeleted,
                 Column::Modified => Key::ColumnModified,
+                Column::Created if self.tab().is_downloads() => Key::ColumnDownloaded,
                 Column::Created => Key::ColumnCreated,
                 Column::Kind if folder => Key::ColumnFolder,
                 Column::Kind => Key::ColumnKind,
@@ -536,9 +537,16 @@ impl App {
         let (count, across) = (view.len(), view.across.max(1));
         let first = view.top / row;
         let lines = first as usize..(first + list.h() / row + 2) as usize;
+        let lines: Vec<_> = lines.map(|line| (line, view.at(line))).collect();
         let drives = self.tab().shows_drives();
         let mut date = Vec::new();
-        for position in lines.start * across..(lines.end * across).min(count) {
+        for &(line, what) in &lines {
+            if let Err(name) = what {
+                self.draw_heading(c, line, name);
+            }
+        }
+        let positions = lines.iter().filter_map(|(_, what)| what.ok());
+        for position in positions.flat_map(|first| first..(first + across).min(count)) {
             if !c.sees(self.line(position)) {
                 continue;
             }
@@ -562,6 +570,26 @@ impl App {
             let side = self.px(if wide { 2 } else { 4 });
             let color = if wide { theme.dim } else { theme.faint };
             c.round(handle.inset(side, self.px(2)), self.px(SCROLL), color);
+        }
+    }
+
+    /// When everything below it came.
+    fn draw_heading(&self, c: &mut Canvas, line: usize, name: Key) {
+        let (list, row) = (self.layout.list, self.row());
+        let top = list.t + line as i32 * row - self.tab().view.top;
+        let area = Rect::sized(list.l, top, list.w() - self.px(SCROLL), row);
+        if c.sees(area) {
+            let inner = area.inset(self.px(12), 0);
+            let end = c.text(
+                Font::Small,
+                &wide(t(name)),
+                inner,
+                self.theme.dim,
+                Align::Left,
+            );
+            let middle = (area.t + area.b) / 2;
+            let rule = Rect::new(end + self.px(10), middle, inner.r, middle + 1);
+            c.fill(rule, self.theme.line);
         }
     }
 

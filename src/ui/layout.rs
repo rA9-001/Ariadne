@@ -340,13 +340,20 @@ impl App {
         let tab = self.tab();
         let folder = tab.search.is_some() || tab.shows_bin();
         let kind = column(if folder { 260 } else { 150 }, 300);
-        let shown = self.settings.created && !folder && tab.target().is_some();
-        let created = if shown {
+        let (is_downloads, both) = (tab.is_downloads(), self.settings.created);
+        let created = if is_downloads {
+            column(140, 200)
+        } else if both && !folder && tab.target().is_some() {
             column(140, 340)
         } else {
             Rect::default()
         };
-        let mut modified = column(140, 200);
+        // Hardly anything is changed after it was downloaded, so this would say the same again.
+        let mut modified = if is_downloads && !both {
+            Rect::default()
+        } else {
+            column(140, 200)
+        };
         if is_network {
             (size, modified) = Default::default();
         }
@@ -373,7 +380,7 @@ impl App {
             // A few drives in a wide window do not become wider and wider.
             width = width.min(self.px(TILE.0 * 5 / 4));
         }
-        let (line, column) = ((position / across) as i32, (position % across) as i32);
+        let (line, column) = (view.line(position) as i32, (position % across) as i32);
         Rect::sized(
             list.l + column * width,
             list.t + line * row - view.top,
@@ -395,7 +402,7 @@ impl App {
         let view = &self.tab().view;
         let across = view.across.max(1);
         let line = (y - self.layout.list.t + view.top).max(0) / self.row();
-        let first = line as usize * across;
+        let first = view.at(line as usize).ok()?;
         // Between two pictures there is room for beginning to draw a box.
         let gap = if self.tab().previews { self.px(5) } else { 0 };
         let mut line = first..view.len().min(first + across);

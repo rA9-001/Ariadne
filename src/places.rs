@@ -6,11 +6,12 @@ use crate::{
     listing::{Listing, Raw},
     loc::{Key, t},
     network,
+    sort::{Column, Sort},
 };
 use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
-    sync::mpsc::channel,
+    sync::{OnceLock, mpsc::channel},
     thread,
     time::{Duration, Instant},
 };
@@ -64,6 +65,39 @@ impl Place {
             _ if network::server(path).is_some() => Self::Server,
             _ => Self::Folder,
         }
+    }
+}
+
+/// Whether two paths are the same, however somebody wrote them.
+pub fn is_same(one: &Path, other: &Path) -> bool {
+    // This leaves out a separator at the end.
+    let (one, other) = (one.components().as_path(), other.components().as_path());
+    one.as_os_str().eq_ignore_ascii_case(other)
+}
+
+/// Where browsers put what they download. Asking Windows takes some milliseconds the first time.
+fn downloads() -> Option<&'static Path> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| known_path(&FOLDERID_Downloads))
+        .as_deref()
+}
+
+pub fn is_downloads(path: &Path) -> bool {
+    downloads().is_some_and(|downloads| is_same(downloads, path))
+}
+
+/// The order of a place that nobody has sorted yet.
+pub fn order(path: &Path) -> Sort {
+    let by = match Place::by_name(path) {
+        // What was deleted by mistake was usually deleted just now.
+        Place::RecycleBin => Column::Modified,
+        // And what somebody looks for here usually came just now.
+        Place::Folder if is_downloads(path) => Column::Created,
+        _ => return Sort::default(),
+    };
+    Sort {
+        by,
+        descending: true,
     }
 }
 
@@ -271,7 +305,11 @@ pub fn known() -> Vec<Known> {
     ];
     let folders = FOLDERS.iter().filter_map(|(id, name, glyph)| {
         Some(Known {
-            path: known_path(id)?,
+            path: if *id == FOLDERID_Downloads {
+                downloads()?.into()
+            } else {
+                known_path(id)?
+            },
             name: *name,
             glyph: *glyph,
         })

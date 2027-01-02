@@ -2,9 +2,14 @@
 
 use crate::{
     loc::{self, Language},
+    places,
     sort::{Column, Sort},
 };
-use std::{fmt::Write, fs, path::PathBuf};
+use std::{
+    fmt::Write,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
@@ -21,8 +26,10 @@ pub struct Settings {
     pub previews: bool,
     /// Folders the user put into the sidebar.
     pub pins: Vec<PathBuf>,
-    /// The order of the files the last time, if that is to be remembered.
-    pub sort: Option<Sort>,
+    /// The folders that somebody has sorted, and how. The latest is the last.
+    pub orders: Vec<(PathBuf, Sort)>,
+    /// That is to be remembered after the window is closed.
+    pub keep_orders: bool,
     pub tabs: Option<Tabs>,
 }
 
@@ -52,11 +59,15 @@ impl Default for Settings {
             sizes: false,
             previews: false,
             pins: Vec::new(),
-            sort: None,
+            orders: Vec::new(),
+            keep_orders: false,
             tabs: None,
         }
     }
 }
+
+/// Of so many folders, the order is known.
+const ORDERS: usize = 300;
 
 /// `ARIADNE_PROFILE` names a folder to use instead of the real one, to try a build without
 /// disturbing the installed one.
@@ -90,6 +101,23 @@ impl Settings {
         change(self);
     }
 
+    /// The order of what is in a folder.
+    pub fn order(&self, folder: &Path) -> Sort {
+        let mut orders = self.orders.iter();
+        let own = orders.find(|(path, _)| places::is_same(path, folder));
+        own.map_or_else(|| places::order(folder), |(_, order)| *order)
+    }
+
+    pub fn set_order(&mut self, folder: &Path, order: Sort) {
+        self.orders
+            .retain(|(path, _)| !places::is_same(path, folder));
+        if order != places::order(folder) {
+            self.orders.push((folder.into(), order));
+            let too_many = self.orders.len().saturating_sub(ORDERS);
+            self.orders.drain(..too_many);
+        }
+    }
+
     /// Losing preferences is not worth an error message.
     fn save(&self) {
         if let Some(file) = file() {
@@ -118,22 +146,25 @@ impl Settings {
                 "sizes" => s.sizes = value == "true",
                 "previews" => s.previews = value == "true",
                 "pin" => s.pins.push(value.into()),
-                "sort" => {
-                    let (by, way) = value.split_once(' ').unwrap_or((value, ""));
-                    let by = COLUMNS
-                        .into_iter()
-                        .find(|column| format!("{column:?}") == by);
-                    s.sort = Some(Sort {
-                        by: by.unwrap_or_default(),
-                        descending: way == "down",
-                    });
-                }
+                // Up to 0.4.1, this was one order for all folders.
+                "sort" => s.keep_orders = true,
+                "order" => s.orders.extend(Self::parse_order(value)),
                 "tabs" => s.tabs.get_or_insert_default().active = value.parse().unwrap_or(0),
                 "tab" => s.tabs.get_or_insert_default().paths.push(value.into()),
                 _ => {}
             }
         }
         s
+    }
+
+    /// "Size down C:\\folder"
+    fn parse_order(text: &str) -> Option<(PathBuf, Sort)> {
+        let (by, rest) = text.split_once(' ')?;
+        let (way, path) = rest.split_once(' ')?;
+        let mut columns = COLUMNS.into_iter();
+        let by = columns.find(|column| format!("{column:?}") == by)?;
+        let descending = way == "down";
+        Some((path.into(), Sort { by, descending }))
     }
 
     fn to_text(&self) -> String {
@@ -153,9 +184,12 @@ impl Settings {
         for pin in &self.pins {
             line("pin", pin.display().to_string());
         }
-        if let Some(Sort { by, descending }) = self.sort {
-            let way = if descending { "down" } else { "up" };
-            line("sort", format!("{by:?} {way}"));
+        if self.keep_orders {
+            line("sort", "by folder".into());
+            for (path, Sort { by, descending }) in &self.orders {
+                let way = if *descending { "down" } else { "up" };
+                line("order", format!("{by:?} {way} {}", path.display()));
+            }
         }
         if let Some(tabs) = &self.tabs {
             line("tabs", tabs.active.to_string());
@@ -171,6 +205,11 @@ impl Settings {
 mod tests {
     use super::*;
 
+    const SIZE: Sort = Sort {
+        by: Column::Size,
+        descending: true,
+    };
+
     #[test]
     fn what_is_written_is_read_again() {
         let settings = Settings {
@@ -182,10 +221,11 @@ mod tests {
             sizes: true,
             previews: true,
             pins: vec![r"C:\a = b".into(), r"\\nas\films".into()],
-            sort: Some(Sort {
-                by: Column::Size,
-                descending: true,
-            }),
+            orders: vec![
+                (r"C:\a = b\c d".into(), SIZE),
+                (crate::places::RECYCLE_BIN.into(), Sort::default()),
+            ],
+            keep_orders: true,
             tabs: Some(Tabs {
                 paths: vec![r"C:\".into(), crate::places::COMPUTER.into()],
                 active: 1,
@@ -198,14 +238,64 @@ mod tests {
     fn nonsense_falls_back_to_the_defaults() {
         let text = "window = 1 2 x\nhidden = maybe\nnothing\n = \n";
         assert_eq!(Settings::parse(text), Settings::default());
-        let odd = Settings::parse("sort = Colour up\ntabs = many\n");
-        assert_eq!(odd.sort, Some(Sort::default()));
+        let odd = Settings::parse("order = Colour up C:\\x\norder = Size\ntabs = many\n");
+        assert_eq!(odd.orders, []);
         assert_eq!(odd.tabs, Some(Tabs::default()));
     }
 
     #[test]
     fn nothing_is_remembered_unless_somebody_wants_it() {
-        let text = Settings::default().to_text();
-        assert!(!text.contains("sort") && !text.contains("tab") && !text.contains("pin"));
+        let mut settings = Settings::default();
+        settings.set_order(Path::new(r"C:\a"), SIZE);
+        let text = settings.to_text();
+        assert!(!text.contains("sort") && !text.contains("order"));
+        assert!(!text.contains("tab") && !text.contains("pin"));
+    }
+
+    #[test]
+    fn every_folder_has_its_own_order() {
+        let mut settings = Settings::default();
+        let (a, b) = (Path::new(r"C:\a"), Path::new(r"C:\b"));
+        settings.set_order(a, SIZE);
+        assert_eq!(
+            (settings.order(a), settings.order(b)),
+            (SIZE, Sort::default())
+        );
+        // What is in a folder is not sorted like the folder.
+        assert_eq!(settings.order(Path::new(r"C:\a\x")), Sort::default());
+        // It does not matter how somebody writes it.
+        assert_eq!(settings.order(Path::new(r"c:\A\")), SIZE);
+        settings.set_order(a, Sort::default());
+        assert_eq!(settings.orders, []);
+        for i in 0..ORDERS + 5 {
+            settings.set_order(&a.join(i.to_string()), SIZE);
+        }
+        assert_eq!(settings.orders.len(), ORDERS);
+        assert_eq!(settings.orders[0].0, a.join("5"));
+    }
+
+    #[test]
+    fn downloads_and_the_recycle_bin_begin_with_the_latest() {
+        let latest = |by| Sort {
+            by,
+            descending: true,
+        };
+        let mut settings = Settings::default();
+        let bin = Path::new(places::RECYCLE_BIN);
+        assert_eq!(settings.order(bin), latest(Column::Modified));
+        let id = windows::Win32::UI::Shell::FOLDERID_Downloads;
+        let downloads = places::known_path(&id).unwrap();
+        assert_eq!(settings.order(&downloads), latest(Column::Created));
+        assert_eq!(settings.order(&downloads.join("x")), Sort::default());
+        // Somebody can want it otherwise.
+        settings.set_order(&downloads, Sort::default());
+        assert_eq!(settings.order(&downloads), Sort::default());
+        assert_eq!(settings.orders.len(), 1);
+    }
+
+    #[test]
+    fn what_an_older_version_remembered_is_understood() {
+        let settings = Settings::parse("sort = Size down\n");
+        assert!(settings.keep_orders && settings.orders.is_empty());
     }
 }

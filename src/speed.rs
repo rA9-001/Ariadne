@@ -8,6 +8,7 @@
 //! `ARIADNE_FOLDER` names the folder to read. Without it, that is `System32`.
 
 use crate::{
+    days::Steps,
     event::{Event, Post},
     folder,
     listing::Listing,
@@ -76,6 +77,14 @@ fn speed() {
             });
         }
     }
+    let mut listing = Listing::read(&folder, true).unwrap();
+    sort::by_name(&mut listing);
+    time("show like the downloads, with headings", RUNS, || {
+        let mut order = all.clone();
+        sort::by_arrival(&listing, &mut order, true);
+        let created = |&entry: &u32| listing.created(entry as usize);
+        Steps::now().divide(&order, created)
+    });
     for text in ["m", "many 77 rs", "77", "*.rs", "nothing"] {
         let query = Query::new(text);
         time(&format!("filter by {text}"), RUNS, || {

@@ -384,6 +384,11 @@ impl Listing {
         (self.names, self.entries, self.created) = (names, entries, created);
     }
 
+    /// Nobody wants to know when the entries were created.
+    pub fn forget_created(&mut self) {
+        self.created = Vec::new();
+    }
+
     /// When an entry was created, or 0 if nobody asked.
     pub fn created(&self, index: usize) -> i64 {
         self.created.get(index).copied().unwrap_or(0)

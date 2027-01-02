@@ -78,7 +78,15 @@ enum Source {
 impl Source {
     fn read(&mut self) -> io::Result<Listing> {
         match self {
-            Self::Folder { path, created } => Listing::read(path, *created),
+            Self::Folder { path, created } => {
+                let mut listing = Listing::read(path, true)?;
+                // When the window opens, Windows needs some milliseconds to say where downloads
+                // go. By now, the answer is there.
+                if !*created && !places::is_downloads(path) {
+                    listing.forget_created();
+                }
+                Ok(listing)
+            }
             Self::Network => Ok(network::computers()),
             Self::Server(name) => network::shares(name),
             Self::Archive { file, inner, .. } => Archive::of(file)?.list(inner),

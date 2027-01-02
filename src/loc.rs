@@ -93,10 +93,21 @@ texts! {
     ColumnName: "Name", "Name";
     ColumnModified: "Modified", "Geändert";
     ColumnCreated: "Created", "Erstellt";
+    ColumnDownloaded: "Downloaded", "Heruntergeladen";
     ColumnDeleted: "Deleted", "Gelöscht";
     ColumnKind: "Type", "Typ";
     ColumnFolder: "Folder", "Ordner";
     ColumnSize: "Size", "Größe";
+
+    // ---------- When something was downloaded ----------
+    Today: "Today", "Heute";
+    Yesterday: "Yesterday", "Gestern";
+    ThisWeek: "Earlier this week", "Anfang dieser Woche";
+    LastWeek: "Last week", "Letzte Woche";
+    ThisMonth: "Earlier this month", "Anfang dieses Monats";
+    LastMonth: "Last month", "Letzter Monat";
+    ThisYear: "Earlier this year", "Anfang dieses Jahres";
+    LongAgo: "A long time ago", "Vor langer Zeit";
     Empty: "This folder is empty", "Dieser Ordner ist leer";
     BinIsEmpty: "The recycle bin is empty", "Der Papierkorb ist leer";
     NoMatches: "Nothing here matches", "Hier passt nichts";

@@ -3,6 +3,7 @@
 mod archive;
 mod clipboard;
 mod content;
+mod days;
 mod drag;
 mod event;
 mod folder;

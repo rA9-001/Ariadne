@@ -1,5 +1,7 @@
 //! What the user sees of a listing: which entries, in what order, and which are selected.
 
+use crate::loc::Key;
+
 /// Which entries a click or a key affects.
 #[derive(Clone, Copy, PartialEq)]
 pub enum How {
@@ -15,6 +17,9 @@ pub enum How {
 pub struct View {
     /// Indices of the entries on display. A position is an index into this.
     pub order: Vec<u32>,
+    /// What stands above some of the positions. Each of these takes up a line, and there are none
+    /// if entries are next to each other.
+    pub headings: Vec<(usize, Key)>,
     /// By entry, so that sorting does not change the selection.
     marked: Vec<bool>,
     count: usize,
@@ -50,6 +55,7 @@ impl View {
         }
         self.marked = marked;
         self.order = order;
+        self.headings.clear();
     }
 
     /// The entries were put in another order. `before` says which number each one had.
@@ -159,18 +165,40 @@ impl View {
         self.marked.clone()
     }
 
-    /// Selects these positions in addition to an earlier selection.
-    pub fn band(&mut self, before: &[bool], is_in: impl Fn(usize) -> bool) {
+    /// Selects what is in these lines and columns in addition to an earlier selection.
+    pub fn band(&mut self, before: &[bool], is_in: impl Fn(usize, usize) -> bool) {
         for position in 0..self.len() {
             let was = before.get(self.entry(position)) == Some(&true);
-            self.mark(position, was || is_in(position));
+            let column = position % self.across.max(1);
+            self.mark(position, was || is_in(self.line(position), column));
         }
+    }
+
+    // ---------- Lines ----------
+
+    /// The line a position is in.
+    pub fn line(&self, position: usize) -> usize {
+        let above = self.headings.iter().filter(|(at, _)| *at <= position);
+        position / self.across.max(1) + above.count()
+    }
+
+    /// What stands in a line: a heading, or entries from this position on.
+    pub fn at(&self, line: usize) -> Result<usize, Key> {
+        let mut above = 0;
+        for &(at, name) in &self.headings {
+            match at + above {
+                heading if heading == line => return Err(name),
+                heading if heading > line => break,
+                _ => above += 1,
+            }
+        }
+        Ok((line - above) * self.across.max(1))
     }
 
     // ---------- Scrolling ----------
 
     fn last_top(&self, row: i32, height: i32) -> i32 {
-        let lines = self.len().div_ceil(self.across.max(1));
+        let lines = self.len().div_ceil(self.across.max(1)) + self.headings.len();
         (lines as i32 * row - height).max(0)
     }
 
@@ -178,10 +206,12 @@ impl View {
         self.top = (self.top + by).clamp(0, self.last_top(row, height));
     }
 
-    /// Scrolls just far enough to see this position.
+    /// Scrolls just far enough to see this position, and the heading right above it.
     pub fn reveal(&mut self, position: usize, row: i32, height: i32) {
-        let top = (position / self.across.max(1)) as i32 * row;
-        self.top = self.top.min(top).max(top + row - height);
+        let line = self.line(position) as i32;
+        let heading = self.headings.iter().any(|(at, _)| *at == position);
+        let top = (line - heading as i32) * row;
+        self.top = self.top.min(top).max((line + 1) * row - height);
         self.scroll(0, row, height);
     }
 
@@ -273,9 +303,9 @@ mod tests {
         let mut view = view(6);
         view.select(0, How::Alone);
         let before = view.marks();
-        view.band(&before, |i| (2..5).contains(&i));
+        view.band(&before, |line, _| (2..5).contains(&line));
         assert_eq!(selected(&view), [0, 2, 3, 4]);
-        view.band(&before, |i| (2..3).contains(&i));
+        view.band(&before, |line, _| (2..3).contains(&line));
         assert_eq!((selected(&view), view.count()), (vec![0, 2], 2));
     }
 
@@ -320,5 +350,34 @@ mod tests {
         view.select_all();
         view.scroll(10, 10, 100);
         assert_eq!((view.count(), view.top), (0, 0));
+    }
+
+    #[test]
+    fn headings_take_up_lines_of_their_own() {
+        let mut view = view(5);
+        view.headings = vec![(0, Key::Today), (2, Key::LastWeek), (3, Key::LongAgo)];
+        let lines: Vec<_> = (0..9).map(|line| view.at(line)).collect();
+        let (today, week, ago) = (Err(Key::Today), Err(Key::LastWeek), Err(Key::LongAgo));
+        // Behind the last line there is nothing, which is where a position is that does not exist.
+        let expected = [today, Ok(0), Ok(1), week, Ok(2), ago, Ok(3), Ok(4), Ok(5)];
+        assert_eq!(lines, expected);
+        for position in 0..5 {
+            assert_eq!(view.at(view.line(position)), Ok(position));
+        }
+        // All eight lines can be seen, and the first entry with its heading.
+        view.scroll(1000, 10, 30);
+        assert_eq!(view.top, 50);
+        view.reveal(2, 10, 30);
+        assert_eq!(view.top, 30);
+        view.reveal(1, 10, 30);
+        assert_eq!(view.top, 20);
+        view.reveal(4, 10, 30);
+        assert_eq!(view.top, 50);
+        // A box around the third and fourth line has one entry in it.
+        view.band(&[], |line, _| (2..4).contains(&line));
+        assert_eq!(selected(&view), [1]);
+        // Another order has other headings, or none.
+        view.show(vec![4, 3], 5);
+        assert_eq!((view.at(0), view.line(1)), (Ok(0), 1));
     }
 }

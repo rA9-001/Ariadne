@@ -195,9 +195,7 @@ pub fn run(start: Start, settings: Settings) {
     if paths.is_empty() {
         paths.push(places::COMPUTER.into());
     }
-    let order = settings.sort.unwrap_or_default();
-    let tabs = paths.into_iter().map(|path| Tab::new(path, order));
-    let mut tabs: Vec<Tab> = tabs.collect();
+    let mut tabs: Vec<Tab> = paths.into_iter().map(Tab::new).collect();
     let active = active.min(tabs.len() - 1);
     tabs[active].wanted.extend(select);
     let mut app = App {
@@ -464,8 +462,7 @@ impl App {
     }
 
     fn open_tab(&mut self, path: PathBuf, show: bool) {
-        let order = self.settings.sort.unwrap_or_default();
-        self.tabs.insert(self.active + 1, Tab::new(path, order));
+        self.tabs.insert(self.active + 1, Tab::new(path));
         if show {
             self.show_tab(self.active + 1)
         } else {
@@ -1046,6 +1043,7 @@ impl App {
                     listing.remember_sizes(&tab.listing);
                 }
                 tab.error = None;
+                tab.order = self.settings.order(&tab.path);
                 tab.fill(listing, hidden);
                 tab.choose_previews(self.settings.previews);
                 if measures {

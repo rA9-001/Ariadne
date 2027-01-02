@@ -13,7 +13,7 @@ use crate::{
     gfx::{Font, Rect},
     places::{self, Place},
     settings::Settings,
-    sort::{Column, Sort},
+    sort::Column,
 };
 use std::{
     path::{Path, PathBuf},
@@ -185,8 +185,7 @@ impl App {
         let width = ((list.w() - scroll) / across as i32).max(1);
         let (left, right) = (from.0.min(x) - list.l, from.0.max(x) - list.l);
         let (left, right) = ((left / width) as usize, (right / width) as usize);
-        view.band(before, |position| {
-            let (line, column) = (position / across, position % across);
+        view.band(before, |line, column| {
             (first as usize..last as usize).contains(&line)
                 && (across == 1 || (left..=right).contains(&column))
         });
@@ -558,11 +557,15 @@ impl App {
         let tab = self.tab_mut();
         tab.sort_by(column);
         tab.arrange(hidden);
-        let order = tab.order;
-        if self.settings.sort.is_some_and(|before| before != order) {
-            // Another window may have turned that off.
-            self.settings
-                .change(|settings| settings.sort = settings.sort.and(Some(order)));
+        // What a search found is only in an order for as long as it is there.
+        if tab.search.is_none() {
+            let (path, order) = (tab.path.clone(), tab.order);
+            let change = |settings: &mut Settings| settings.set_order(&path, order);
+            if self.settings.keep_orders {
+                self.settings.change(change);
+            } else {
+                change(&mut self.settings);
+            }
         }
         self.redraw_all();
     }
@@ -570,17 +573,13 @@ impl App {
     /// Shows when the files were created, or not any more.
     pub fn toggle_created(&mut self) {
         let created = !self.settings.created;
-        // Without the column, nobody could see what the order is.
-        let forget = |order: &mut Sort| {
-            if !created && order.by == Column::Created {
-                *order = Sort::default();
-            }
-        };
         self.settings.change(|settings| {
             settings.created = created;
-            settings.sort.iter_mut().for_each(forget);
+            // Without the column, nobody could see what the order is.
+            settings.orders.retain(|(path, order)| {
+                created || order.by != Column::Created || places::is_downloads(path)
+            });
         });
-        self.tabs.iter_mut().for_each(|tab| forget(&mut tab.order));
         let tab = self.tab();
         if tab.target().is_some() && tab.search.is_none() {
             self.read();
@@ -872,8 +871,14 @@ impl App {
         self.focused = active;
         if active {
             // Another window may have changed these.
-            let Settings { pins, sort, .. } = Settings::load();
-            (self.settings.pins, self.settings.sort) = (pins, sort);
+            let saved = Settings::load();
+            self.settings.pins = saved.pins;
+            self.settings.keep_orders = saved.keep_orders;
+            if saved.keep_orders {
+                self.settings.orders = saved.orders;
+            }
+            // It may be another day.
+            self.tab_mut().divide();
         }
         // Drives that can be ejected are not watched, so this is the moment to look again.
         // The same goes for how much is on a drive, which only matters where it is shown.

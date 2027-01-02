@@ -273,7 +273,7 @@ fn sizes(text: &str) -> Says<u64> {
     })
 }
 
-const DAY: i64 = 24 * 60 * 60 * 10_000_000;
+pub const DAY: i64 = 24 * 60 * 60 * 10_000_000;
 /// Days that have a name, and how many there are up to the end of today.
 const DAYS: [(&str, i64); 10] = [
     ("today", 1),
@@ -289,7 +289,7 @@ const DAYS: [(&str, i64); 10] = [
 ];
 
 /// Midnight at the beginning of a day, on the clock of this PC.
-fn midnight(year: u16, month: u16, day: u16) -> Option<i64> {
+pub fn midnight(year: u16, month: u16, day: u16) -> Option<i64> {
     let day = SYSTEMTIME {
         wYear: year,
         wMonth: month,
@@ -302,7 +302,7 @@ fn midnight(year: u16, month: u16, day: u16) -> Option<i64> {
 }
 
 /// The same moment without a time zone, the way files have it.
-fn everywhere(time: i64) -> i64 {
+pub fn everywhere(time: i64) -> i64 {
     let here = FILETIME {
         dwLowDateTime: time as u32,
         dwHighDateTime: (time >> 32) as u32,

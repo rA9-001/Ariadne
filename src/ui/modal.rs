@@ -388,7 +388,7 @@ fn offer(window: HWND, release: Release) {
 }
 
 fn app_menu(window: HWND, at: POINT) {
-    let Some((settings, order)) = with(|app| (app.settings.clone(), app.tab().order)) else {
+    let Some(settings) = with(|app| app.settings.clone()) else {
         return;
     };
     let takeover = Takeover::default();
@@ -405,7 +405,7 @@ fn app_menu(window: HWND, at: POINT) {
         entry(t(Key::ShowCreated), settings.created, false),
         entry(t(Key::ShowSizes), settings.sizes, false),
         entry(t(Key::ShowPreviews), settings.previews, false),
-        entry(t(Key::KeepSort), settings.sort.is_some(), false),
+        entry(t(Key::KeepSort), settings.keep_orders, false),
         entry(t(Key::KeepTabs), settings.tabs.is_some(), false),
         entry(t(Key::Default), is_on, true),
         entry("English", !german, true),
@@ -425,8 +425,13 @@ fn app_menu(window: HWND, at: POINT) {
         Some(2) => drop(with(|app| app.toggle_sizes())),
         Some(3) => drop(with(|app| app.toggle_previews())),
         Some(4) => {
-            let sort = settings.sort.is_none().then_some(order);
-            change(&|settings| settings.sort = sort);
+            // Turned on, it begins with what this window knows.
+            let orders = &settings.orders;
+            let keep = !settings.keep_orders;
+            change(&|settings| {
+                settings.keep_orders = keep;
+                settings.orders = orders.clone();
+            });
         }
         Some(5) => {
             let on = settings.tabs.is_none();

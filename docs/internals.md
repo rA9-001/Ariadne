@@ -265,6 +265,21 @@ is turned off halfway, the rest is still in the recycle bin. What cannot be dele
 left for Windows, which says which program uses it or asks for administrator rights. Deleting only
 some of the files in there works the same way.
 
+## The order of a folder
+
+Every folder has an order of its own. Only what differs from the usual order is kept, for the 300 folders that
+were sorted last: as long as the window is open, or in `settings.txt` if the sorting is to be remembered.
+The usual order is by name, with two exceptions. The recycle bin begins with what was deleted last, and the
+folder for downloads with what came last.
+
+- **When something came is when it was created here**, and not when it was changed. The Windows Explorer goes
+  by the latter, so a file that keeps its old date on the way ends up far down.
+- **Folders are not in front there**, so what was unpacked is next to the file it came in.
+- **The headings are found by halving** the sorted list, not by looking at every date. Sorting and dividing
+  100,000 files takes 4 ms, and 300 files 0.03 ms.
+- **Windows needs 3 to 5 ms to say where downloads go**, but only the first time. The folder is read before
+  that answer is needed, so opening one takes as long as it did without all this.
+
 ## Taking over from the Windows Explorer
 
 All of this is under `HKEY_CURRENT_USER\Software\Classes`:
